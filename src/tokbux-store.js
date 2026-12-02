@@ -24,10 +24,18 @@ import { creditTokbux } from './avatar-router.js';
 
 // store product id (the same in App Store Connect and Google Play) -> TokBux it gives
 export const TOKBUX_PACKS = { tokbux_80: 80, tokbux_500: 500, tokbux_1200: 1200, tokbux_3000: 3000, tokbux_8500: 8500 };
+// No Rules FC's own app (2026-12-02) sells the same Pixils to the same accounts, with its own store items: Apple ties
+// every in-app purchase to one app. Same packs, same prices.
+export const NRFC_PACKS = { nrfc_pixils_80: 80, nrfc_pixils_500: 500, nrfc_pixils_1200: 1200, nrfc_pixils_3000: 3000, nrfc_pixils_8500: 8500 };
+const ALL_PACKS = { ...TOKBUX_PACKS, ...NRFC_PACKS };
 // the US list price, for the revenue page (the stores charge local prices; this is what a pack is worth in dollars)
-const PACK_USD = { tokbux_80: 0.99, tokbux_500: 4.99, tokbux_1200: 9.99, tokbux_3000: 19.99, tokbux_8500: 49.99 };
+const PACK_USD = { tokbux_80: 0.99, tokbux_500: 4.99, tokbux_1200: 9.99, tokbux_3000: 19.99, tokbux_8500: 49.99,
+  nrfc_pixils_80: 0.99, nrfc_pixils_500: 4.99, nrfc_pixils_1200: 9.99, nrfc_pixils_3000: 19.99, nrfc_pixils_8500: 49.99 };
 
 const BUNDLE_ID = 'com.olasubomi.gametok';
+// which app sells which items (Apple's bundle id): a purchase only counts in the app it was made for
+const APP_OF = Object.fromEntries([...Object.keys(TOKBUX_PACKS).map((k) => [k, BUNDLE_ID]), ...Object.keys(NRFC_PACKS).map((k) => [k, 'com.olasubomi.norulesfc'])]);
+const OUR_APPS = new Set(Object.values(APP_OF));
 const PACKAGE = 'com.vogeza';
 // Apple Root CA - G3 (www.apple.com/certificateauthority), the root every App Store signature chains up to
 const APPLE_ROOT_G3_SHA256 = '63343ABFB89A6A03EBB57E9B3F5FA7BE7C4F5C756F3017B3A8C488C3653E9179';
@@ -88,7 +96,7 @@ async function playApi(method, url) {
 
 // credit a checked purchase once; null when this transaction was already counted
 async function credit(store, transactionId, userId, productId, sandbox) {
-  const tokbux = TOKBUX_PACKS[productId];
+  const tokbux = ALL_PACKS[productId];
   const balance = await creditTokbux(userId, tokbux, sandbox ? 'purchase_sandbox' : 'purchase', `${store}:buy:${transactionId}`);
   if (balance !== null) {
     await pool.query(`INSERT INTO tokbux_purchases (store, transaction_id, user_id, product_id, tokbux, usd, sandbox)
@@ -126,7 +134,7 @@ export async function checkPlayRefunds() {
 
 const router = express.Router();
 
-router.get('/packs', (req, res) => res.json({ packs: TOKBUX_PACKS }));
+router.get('/packs', (req, res) => res.json({ packs: req.query.app === 'no-rules-fc' ? NRFC_PACKS : TOKBUX_PACKS }));
 
 router.post('/verify', async (req, res) => {
   try {
@@ -135,16 +143,17 @@ router.post('/verify', async (req, res) => {
     if (!u.rows[0]) return res.status(401).json({ error: 'Sign in to buy TokBux', code: 'SIGN_IN' });
     const userId = u.rows[0].id;
     const { platform, productId, token } = req.body || {};
-    if (!TOKBUX_PACKS[productId] || !token) return res.status(400).json({ error: 'Unknown pack' });
+    if (!ALL_PACKS[productId] || !token) return res.status(400).json({ error: 'Unknown pack' });
 
     if (platform === 'ios') {
       let t;
       try { t = appleSigned(token); } catch (e) { console.warn('[TokBux] Apple purchase rejected:', e.message); return res.status(400).json({ error: 'That purchase could not be checked' }); }
-      if (t.bundleId !== BUNDLE_ID || t.productId !== productId || t.revocationDate) return res.status(400).json({ error: 'That purchase could not be checked' });
+      if (t.bundleId !== APP_OF[productId] || t.productId !== productId || t.revocationDate) return res.status(400).json({ error: 'That purchase could not be checked' });
       const balance = await credit('apple', t.transactionId, userId, productId, t.environment !== 'Production');
       return res.json({ ok: true, credited: balance !== null });
     }
     if (platform === 'android') {
+      if (APP_OF[productId] !== BUNDLE_ID) return res.status(400).json({ error: 'Unknown pack' });   // (No Rules FC isn't on Google Play yet)
       let p;
       try { p = await playApi('GET', `/purchases/products/${encodeURIComponent(productId)}/tokens/${encodeURIComponent(token)}`); }
       catch (e) { console.warn('[TokBux] Play purchase rejected:', e.message); return res.status(e.status >= 500 ? 502 : 400).json({ error: 'That purchase could not be checked' }); }
@@ -168,14 +177,14 @@ router.post('/verify', async (req, res) => {
 router.post('/apple-notifications', async (req, res) => {
   try {
     const n = appleSigned(req.body?.signedPayload);
-    if (n.data?.bundleId !== BUNDLE_ID) return res.json({ ok: true });
+    if (!OUR_APPS.has(n.data?.bundleId)) return res.json({ ok: true });
     if (n.notificationType === 'REFUND' && n.data.signedTransactionInfo) {
       const t = appleSigned(n.data.signedTransactionInfo);
       await refund('apple', t.transactionId);
     }
     if (n.notificationType === 'ONE_TIME_CHARGE' && n.data.signedTransactionInfo) {
       const t = appleSigned(n.data.signedTransactionInfo);
-      const u = TOKBUX_PACKS[t.productId] && t.appAccountToken
+      const u = ALL_PACKS[t.productId] && APP_OF[t.productId] === t.bundleId && t.appAccountToken
         ? await pool.query('SELECT id FROM users WHERE id::text = $1', [String(t.appAccountToken).toLowerCase()]) : { rows: [] };
       if (u.rows[0]) await credit('apple', t.transactionId, u.rows[0].id, t.productId, t.environment !== 'Production');
     }
