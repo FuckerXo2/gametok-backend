@@ -773,6 +773,17 @@ export const runMigrations = async () => {
       CREATE INDEX IF NOT EXISTS idx_email_verification_codes_lookup 
         ON email_verification_codes(LOWER(email), purpose);
 
+      -- Sign in with the Pixil app (2026-12-02): another app of ours asks, the signed-in Pixil app says yes
+      CREATE TABLE IF NOT EXISTS app_handoffs (
+        id VARCHAR(40) PRIMARY KEY,
+        secret_hash VARCHAR(64) NOT NULL,
+        app VARCHAR(40) NOT NULL,
+        user_id UUID REFERENCES users(id) ON DELETE CASCADE,
+        created_at TIMESTAMP DEFAULT NOW(),
+        approved_at TIMESTAMP,
+        claimed_at TIMESTAMP
+      );
+
       CREATE TABLE IF NOT EXISTS user_devices (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
         user_id UUID REFERENCES users(id) ON DELETE CASCADE,

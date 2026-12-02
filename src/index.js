@@ -767,6 +767,59 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
+// ── Sign in with the Pixil app (2026-12-02) ──
+// Another app of ours (No Rules FC) signs a player in with the Pixil app already on the phone, like "Sign in with
+// Epic": 1) the app asks here and keeps a secret, 2) it opens gametok://app-signin?h=ID, 3) the Pixil app shows
+// "Sign in to No Rules FC?" and says yes (as its signed-in player), 4) the app collects the sign-in with its secret.
+// The link carries only the ID, so an app that catches it can't sign in. Five minutes, one use.
+const HANDOFF_APPS = { 'no-rules-fc': { name: 'No Rules FC', back: 'nrfc://signed-in' } };
+const HANDOFF_TTL = "INTERVAL '5 minutes'";
+const sha256 = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
+
+app.post('/api/auth/handoff', async (req, res) => {
+  const appId = String(req.body?.app || '');
+  if (!HANDOFF_APPS[appId]) return res.status(400).json({ error: 'Unknown app', code: 'BAD_APP' });
+  const id = crypto.randomBytes(12).toString('base64url'), secret = crypto.randomBytes(24).toString('base64url');
+  await pool.query('DELETE FROM app_handoffs WHERE created_at < NOW() - INTERVAL \'1 day\'');
+  await pool.query('INSERT INTO app_handoffs (id, secret_hash, app) VALUES ($1, $2, $3)', [id, sha256(secret), appId]);
+  res.json({ id, secret, open: 'gametok://app-signin?h=' + id });
+});
+
+// what the Pixil app's confirm screen shows
+app.get('/api/auth/handoff/:id', async (req, res) => {
+  const r = await pool.query(`SELECT app, approved_at, created_at > NOW() - ${HANDOFF_TTL} AS fresh FROM app_handoffs WHERE id = $1`, [req.params.id]);
+  const h = r.rows[0];
+  if (!h || !h.fresh || h.approved_at) return res.status(410).json({ error: 'This sign-in link has expired. Try again from the game.', code: 'EXPIRED' });
+  res.json({ app: h.app, name: HANDOFF_APPS[h.app]?.name || h.app });
+});
+
+// the Pixil app says yes, as the player signed in there; it then opens `back` to return to the game
+app.post('/api/auth/handoff/:id/approve', async (req, res) => {
+  const user = await userFromToken(req);
+  if (!user) return res.status(401).json({ error: 'Sign in first' });
+  const r = await pool.query(
+    `UPDATE app_handoffs SET user_id = $2, approved_at = NOW() WHERE id = $1 AND approved_at IS NULL AND created_at > NOW() - ${HANDOFF_TTL} RETURNING app`,
+    [req.params.id, user.id]);
+  if (!r.rows[0]) return res.status(410).json({ error: 'This sign-in link has expired. Try again from the game.', code: 'EXPIRED' });
+  res.json({ ok: true, back: HANDOFF_APPS[r.rows[0].app]?.back || null });
+});
+
+// the game collects the sign-in with its secret: { pending: true } until the Pixil app says yes
+app.post('/api/auth/handoff/:id/claim', async (req, res) => {
+  const r = await pool.query(`SELECT *, created_at > NOW() - ${HANDOFF_TTL} AS fresh FROM app_handoffs WHERE id = $1`, [req.params.id]);
+  const h = r.rows[0];
+  if (!h || h.secret_hash !== sha256(req.body?.secret || '')) return res.status(404).json({ error: 'No such sign-in', code: 'NOT_FOUND' });
+  if (h.claimed_at || !h.fresh) return res.status(410).json({ error: 'This sign-in has expired. Try again.', code: 'EXPIRED' });
+  if (!h.approved_at) return res.json({ pending: true });
+  const done = await pool.query('UPDATE app_handoffs SET claimed_at = NOW() WHERE id = $1 AND claimed_at IS NULL RETURNING id', [h.id]);
+  if (!done.rows[0]) return res.status(410).json({ error: 'This sign-in has expired. Try again.', code: 'EXPIRED' });
+  const u = (await pool.query('SELECT * FROM users WHERE id = $1', [h.user_id])).rows[0];
+  if (!u) return res.status(404).json({ error: 'User account not found' });
+  let token = u.token;
+  if (!token) { token = generateToken(); await pool.query('UPDATE users SET token = $1 WHERE id = $2', [token, u.id]); u.token = token; }
+  res.json({ user: await formatUserWithFollowCounts(u), token });
+});
+
 // ── Account settings (the app's Settings screen) ──
 async function userFromToken(req) {
   const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
