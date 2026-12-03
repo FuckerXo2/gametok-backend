@@ -319,7 +319,12 @@ router.get('/items', (req, res) => {
 });
 
 // the Shop's pictures: renders the missing or out-of-date ones (src/avatar-pictures.js; the deploy calls it)
+// only the server itself (src/index.js after start): it proves it with a key made from the server's own secret
 router.post('/pictures/render', async (req, res) => {
+  const row = (await pool.query("SELECT value FROM platform_secrets WHERE name = 'player_session_signing'").catch(() => ({ rows: [] }))).rows[0];
+  const expected = row ? crypto.createHash('sha256').update('pictures:' + row.value).digest('hex') : '';
+  const provided = String(req.headers['x-internal-key'] || '');
+  if (!expected || provided.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(provided), Buffer.from(expected))) return res.status(404).end();
   if (!s3) return res.status(503).json({ error: 'Storage is not configured' });
   try { res.json(await renderPictures({ s3, bucket: R2_BUCKET, publicUrl: R2_PUBLIC_URL })); }
   catch (err) { console.error('[Pictures]', err); res.status(500).json({ error: err.message }); }

@@ -3,7 +3,6 @@ import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
 import os from 'os';
-import { execSync } from 'child_process';
 import { OAuth2Client } from 'google-auth-library';
 import jwt from 'jsonwebtoken';
 import { JwksClient } from 'jwks-rsa';
@@ -25,21 +24,15 @@ import { initializeChatSocket } from './chat-socket.js';
 import { initializePresenceSocket, presenceRouter } from './presence-socket.js';
 import { initializeScoreLobbySocket, scoreLobbyRouter, ensureScoreLobbyColumn } from './score-lobby-socket.js';
 import aiRouter from './ai.js';
-import assetsRouter from './assets-router.js';
 import { postsPublicRouter, postsAdminRouter } from './posts-router.js';
 import avatarRouter, { runAvatarMigration, avatarRecordOf, gameEntitlements, gameSales } from './avatar-router.js';
 import tokbuxStoreRouter, { runTokbuxStoreMigration, revenueReport, checkPlayRefunds } from './tokbux-store.js';
 import appConfigRouter, { runAppConfigMigration } from './app-config.js';
-import blogImagesRouter from './blog-images-router.js';
-import { seedPosts } from './seed-posts.js';
-import { CATEGORIES, isValidCategory, normalizeCategories, setGameCategories, classifyGame } from './categories.js';
+import { CATEGORIES, isValidCategory, setGameCategories } from './categories.js';
 import { backfillGameCategories } from './scripts/backfill-game-categories.js';
 
-import coverArtRouter from './cover-art-router.js';
 import { captureGameScreenshot, autoCaptureGameThumbnail } from './screenshot-service.js';
-import { handleGameUpload, handleGameUploadStart, handleGameUploadFinish, handleGameFilesStart, handleGameFilesFinish, MAX_ZIP_BYTES } from './game-uploads.js';
 import { decidePlatform, platformSql } from './mobile-fit.js';
-import { announceNewGames } from './new-game-push.js';
 import { withCloudSave } from './cloud-save-tag.js';
 import adminInsightsRouter from './admin-insights.js';
 import { maybeSyncStoreStats } from './store-stats.js';
@@ -86,17 +79,10 @@ app.get('/health', (req, res) => {
 
 /**
  * Every /api/admin/* route was reachable by anyone on the internet — including
- * ones that mutate the catalogue and ones that spend money per call (cover-art
- * regeneration, category backfill). This gates the whole prefix in one place
+ * ones that mutate the catalogue. This gates the whole prefix in one place
  * rather than per-route, so a new admin endpoint is protected by default
  * instead of by remembering.
  */
-function adminKeyOk(req) {
-  const required = process.env.ADMIN_KEY || process.env.ADMIN_SECRET;
-  if (!required) return true;
-  const provided = req.query.key || req.headers['x-admin-key'] || req.headers['x-admin-secret'];
-  return provided === required;
-}
 
 /**
  * Gate administrative endpoints. In production, if ADMIN_SECRET or ADMIN_KEY is configured,
@@ -104,11 +90,9 @@ function adminKeyOk(req) {
  */
 async function requireAdmin(req, res, next) {
   const secret = process.env.ADMIN_SECRET || process.env.ADMIN_KEY;
-  if (process.env.NODE_ENV !== 'production' && !secret) return next();
-  if (!secret) return next();
-
+  // (no secret set = no secret way in: only an admin account below; never open by default)
   const provided = req.headers['x-admin-secret'] || req.headers['x-admin-key'] || req.query.key;
-  if (provided === secret) return next();
+  if (secret && provided === secret) return next();
 
   // Or a signed-in account flagged users.is_admin (the admin site at games.gametok.co/admin).
   const bearer = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
@@ -133,14 +117,11 @@ app.use('/api/admin/insights', adminInsightsRouter);
 // 🔥 NATIVE AI PIPELINE MOUNT 🔥
 app.use('/api/ai', aiRouter);
 
-app.use('/api/assets', assetsRouter);
 app.use('/api/posts', postsPublicRouter);
 app.use('/api/avatar', avatarRouter);
 app.use('/api/tokbux', tokbuxStoreRouter);
 app.use('/api/app', appConfigRouter);
 app.use('/api/admin/posts', postsAdminRouter);
-app.use('/api/admin/blog/images', blogImagesRouter);
-app.use('/api/admin/covers', coverArtRouter);
 
 app.use('/api/presence', presenceRouter);
 app.use('/api/score-lobbies', scoreLobbyRouter);
@@ -289,253 +270,9 @@ app.get('/admin/revenue', (req, res) => {
   res.sendFile(path.join(__dirname, '../public/admin/revenue.html'));
 });
 
-// Admin endpoint to assign random 3D avatars to all users
-app.post('/api/admin/assign-avatars', async (req, res) => {
-  const AVATAR_IDS = [
-    'default_3d',
-    'light_curly', 'light_straight', 'light_buzz', 'light_wavy', 'light_ponytail', 'light_spiky',
-    'medium_curly', 'medium_braids', 'medium_fade', 'medium_wavy', 'medium_bun', 'medium_short',
-    'medDark_afro',
-  ];
-  const BG_COLOR = '%23F5D558'; // URL-encoded #F5D558
 
-  try {
-    const result = await pool.query('SELECT id, username, avatar FROM users');
-    const users = result.rows;
-    let updated = 0;
 
-    for (const user of users) {
-      const randomId = AVATAR_IDS[Math.floor(Math.random() * AVATAR_IDS.length)];
-      const avatarUrl = `avatar-creator://${randomId}?bg=${BG_COLOR}`;
-      await pool.query('UPDATE users SET avatar = $1 WHERE id = $2', [avatarUrl, user.id]);
-      updated++;
-    }
 
-    res.json({ success: true, updated, totalUsers: users.length, avatarOptions: AVATAR_IDS.length });
-  } catch (e) {
-    console.error('Assign avatars error:', e);
-    res.status(500).json({ error: 'Failed to assign avatars: ' + e.message });
-  }
-});
-
-// Admin endpoint to regenerate all AI game thumbnails
-app.post('/api/admin/regenerate-thumbnails', async (req, res) => {
-  const { limit, dryRun, force } = req.body;
-
-  try {
-    // Import the regeneration logic
-    const { generateAndApplyCover, deleteCoverAsset } = await import('./cover-art.js');
-
-    // Get all AI-generated games that need new thumbnails
-    // With force=true, regenerate ALL games regardless of current thumbnail URL
-    // (use when R2 files have been deleted but DB still points to them)
-    const query = `
-      SELECT
-        id as draft_id,
-        title,
-        prompt,
-        thumbnail,
-        category,
-        subcategory,
-        primary_tab,
-        interaction_type,
-        classification_tags,
-        discovery_chips,
-        game_url
-      FROM ai_games
-      WHERE is_draft = FALSE
-        AND (html_payload != '' OR game_url IS NOT NULL)
-        ${force ? '' : `AND (thumbnail IS NULL OR thumbnail = '' OR thumbnail NOT LIKE '%r2.dev/covers/%')`}
-      ORDER BY created_at DESC
-      ${limit ? `LIMIT ${limit}` : ''}
-    `;
-
-    const result = await pool.query(query);
-    const games = result.rows;
-
-    if (dryRun) {
-      return res.json({ 
-        success: true, 
-        dryRun: true, 
-        totalGames: games.length,
-        message: `Would regenerate ${games.length} thumbnails`
-      });
-    }
-
-    // Start regeneration in background
-    let successCount = 0;
-    let failCount = 0;
-    let skippedCount = 0;
-
-    // Send immediate response
-    res.json({ 
-      success: true, 
-      message: `Started regenerating ${games.length} thumbnails`,
-      totalGames: games.length
-    });
-
-    // Process in small batches — Stable Horde's anonymous key gets low
-    // priority and chokes under high concurrency.
-    const REGEN_CONCURRENCY = 3;
-    const processGame = async (game) => {
-      try {
-        if (!game.prompt) {
-          skippedCount++;
-          return;
-        }
-
-        const draftId = game.draft_id;
-        const gameId = `gm-ai-${String(draftId).substring(0, 8)}`;
-
-        // Delete old thumbnail if it exists
-        if (game.thumbnail) {
-          await deleteCoverAsset(game.thumbnail);
-        }
-
-        // Build classification object
-        const classification = {
-          category: game.category,
-          subcategory: game.subcategory,
-          primaryTab: game.primary_tab,
-          interactionType: game.interaction_type,
-          tags: Array.isArray(game.classification_tags) ? game.classification_tags : [],
-          discoveryChips: Array.isArray(game.discovery_chips) ? game.discovery_chips : [],
-        };
-
-        // Generate new thumbnail
-        const newThumbnailUrl = await generateAndApplyCover(pool, {
-          draftId,
-          gameId,
-          title: game.title,
-          prompt: game.prompt,
-          classification
-        });
-
-        if (newThumbnailUrl) {
-          successCount++;
-          console.log(`[thumbnail-regen] ✅ ${game.title}: ${newThumbnailUrl}`);
-        } else {
-          failCount++;
-          console.log(`[thumbnail-regen] ❌ ${game.title}: No URL returned`);
-        }
-      } catch (error) {
-        failCount++;
-        console.error(`[thumbnail-regen] ❌ ${game.title}:`, error.message);
-      }
-    };
-
-    for (let i = 0; i < games.length; i += REGEN_CONCURRENCY) {
-      const batch = games.slice(i, i + REGEN_CONCURRENCY);
-      await Promise.all(batch.map(processGame));
-    }
-
-    console.log(`[thumbnail-regen] Complete: ${successCount} success, ${failCount} failed, ${skippedCount} skipped`);
-
-  } catch (e) {
-    console.error('Thumbnail regeneration error:', e);
-    if (!res.headersSent) {
-      res.status(500).json({ error: 'Failed to regenerate thumbnails: ' + e.message });
-    }
-  }
-});
-
-// Admin endpoint to check thumbnail status
-// TEMP backfill — re-encodes oversized cover PNGs to right-sized JPEGs.
-app.post('/api/admin/recompress-covers', async (req, res) => {
-  const { limit } = req.body || {};
-  try {
-    const { recompressCoverByUrl } = await import('./cover-art.js');
-    const { rows } = await pool.query(
-      `SELECT DISTINCT thumbnail FROM games
-        WHERE thumbnail LIKE '%/covers/%'
-        ${limit ? `LIMIT ${parseInt(limit, 10)}` : ''}`
-    );
-
-    res.json({ success: true, message: `Recompressing ${rows.length} covers`, total: rows.length });
-
-    let done = 0, failed = 0, before = 0, after = 0;
-    for (const row of rows) {
-      try {
-        const r = await recompressCoverByUrl(row.thumbnail);
-        if (r) { before += r.before; after += r.after; done += 1; }
-      } catch (e) {
-        failed += 1;
-        console.warn('[recompress] failed', row.thumbnail, e.message);
-      }
-    }
-    console.log(`[recompress] done=${done} failed=${failed} ${(before/1048576).toFixed(1)}MB -> ${(after/1048576).toFixed(1)}MB`);
-  } catch (e) {
-    console.error('recompress-covers error:', e);
-    if (!res.headersSent) res.status(500).json({ error: e.message });
-  }
-});
-
-app.get('/api/admin/thumbnail-status', async (req, res) => {
-  try {
-    // Count total AI games
-    const totalRes = await pool.query(`
-      SELECT COUNT(*) as total 
-      FROM ai_games 
-      WHERE is_draft = FALSE
-    `);
-    
-    // Count games with new AI-generated thumbnails (from R2)
-    const newThumbsRes = await pool.query(`
-      SELECT COUNT(*) as count 
-      FROM ai_games 
-      WHERE is_draft = FALSE 
-      AND thumbnail LIKE '%r2.dev/covers/%'
-    `);
-    
-    // Count games with old Pollinations thumbnails
-    const oldThumbsRes = await pool.query(`
-      SELECT COUNT(*) as count 
-      FROM ai_games 
-      WHERE is_draft = FALSE 
-      AND thumbnail LIKE '%pollinations.ai%'
-    `);
-    
-    // Count games with no thumbnail
-    const noThumbsRes = await pool.query(`
-      SELECT COUNT(*) as count 
-      FROM ai_games 
-      WHERE is_draft = FALSE 
-      AND (thumbnail IS NULL OR thumbnail = '')
-    `);
-    
-    // Get some recent examples
-    const examplesRes = await pool.query(`
-      SELECT title, thumbnail, created_at
-      FROM ai_games 
-      WHERE is_draft = FALSE 
-      AND thumbnail IS NOT NULL
-      ORDER BY created_at DESC
-      LIMIT 5
-    `);
-    
-    const total = parseInt(totalRes.rows[0].total);
-    const newThumbs = parseInt(newThumbsRes.rows[0].count);
-    const oldThumbs = parseInt(oldThumbsRes.rows[0].count);
-    const noThumbs = parseInt(noThumbsRes.rows[0].count);
-    
-    res.json({
-      success: true,
-      total,
-      newAIThumbnails: newThumbs,
-      oldThumbnails: oldThumbs,
-      noThumbnail: noThumbs,
-      progress: total > 0 ? Math.round((newThumbs / total) * 100) : 0,
-      examples: examplesRes.rows.map(g => ({
-        title: g.title,
-        thumbnail: g.thumbnail,
-        type: g.thumbnail.includes('r2.dev') ? 'new' : 'old'
-      }))
-    });
-  } catch (e) {
-    console.error('Thumbnail status error:', e);
-    res.status(500).json({ error: 'Failed to get thumbnail status: ' + e.message });
-  }
-});
 
 // ============================================
 // AUTH ENDPOINTS
@@ -1088,15 +825,38 @@ app.post('/api/auth/logout', async (req, res) => {
   res.json({ success: true });
 });
 
+// Delete the account for good (App Store / Google Play rule). The player proves it's them: their password, or for a
+// Google sign-in account (no password) their @username typed out. Everything tied to users(id) goes with it (ON DELETE
+// CASCADE: Pixils, items, friends, posts, avatar…); game progress is kept under per-game player ids (game_player_stats),
+// so those are worked out for every game and removed too. Used by the Pixil app, the games' bridge.js and
+// gametok.co/delete-account.
 app.delete('/api/auth/delete-account', async (req, res) => {
   const token = req.headers.authorization?.replace('Bearer ', '');
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
+  const { password, confirm } = req.body || {};
 
   try {
-    const result = await pool.query('DELETE FROM users WHERE token = $1 RETURNING id', [token]);
-    if (result.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
+    const u = (await pool.query('SELECT id, username, password FROM users WHERE token = $1', [token])).rows[0];
+    if (!u) return res.status(401).json({ error: 'Invalid token' });
+    if (u.password) {
+      if (!password || u.password !== hashPassword(String(password))) return res.status(403).json({ error: 'Wrong password', code: 'BAD_PASSWORD' });
+    } else if (String(confirm || '').replace(/^@/, '').toLowerCase() !== String(u.username).toLowerCase()) {
+      return res.status(403).json({ error: 'Type your username to confirm', code: 'BAD_CONFIRM' });
+    }
+
+    const games = (await pool.query('SELECT id FROM games')).rows;
+    const ids = [String(u.id)];
+    for (const g of games) for (const mode of ['live', 'test']) ids.push(await pseudonymousPlayerId('user', u.id, g.id, mode));
+    const db = await pool.connect();
+    try {
+      await db.query('BEGIN');
+      await db.query('DELETE FROM game_player_stats WHERE player_id = ANY($1::text[])', [ids]);
+      await db.query('DELETE FROM users WHERE id = $1', [u.id]);
+      await db.query('COMMIT');
+    } catch (e) { await db.query('ROLLBACK').catch(() => {}); throw e; } finally { db.release(); }
     res.json({ success: true });
   } catch (e) {
+    console.error('delete-account', e);
     res.status(500).json({ error: 'Server error' });
   }
 });
@@ -1156,435 +916,14 @@ async function formatUserWithFollowCounts(row) {
 // GAMES ENDPOINTS
 // ============================================
 
-app.post('/api/admin/reseed', async (req, res) => {
-  try {
-    if (process.env.ALLOW_LEGACY_RESEED !== 'true') {
-      return res.status(410).json({
-        error: 'Legacy reseed is disabled',
-        message: 'Explore now uses published AI games, not built-in seed games.'
-      });
-    }
-
-    await seedGames();
-    const result = await pool.query('SELECT COUNT(*) FROM games');
-    res.json({ success: true, gamesCount: parseInt(result.rows[0].count) });
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: 'Failed to reseed' });
-  }
-});
-
-// Helper function to get file size from URL via HEAD request
-async function getFileSizeFromUrl(url) {
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 5000); // 5 second timeout
-
-    const response = await fetch(url, {
-      method: 'HEAD',
-      signal: controller.signal
-    });
-    clearTimeout(timeout);
-
-    const contentLength = response.headers.get('content-length');
-    if (contentLength) {
-      return parseInt(contentLength, 10);
-    }
-    return null; // Unknown size
-  } catch (e) {
-    return null; // Failed to get size
-  }
-}
-
-// Bulk import games from GameMonetize
-app.post('/api/admin/import-gamemonetize', async (req, res) => {
-  const { count = 100, category, portraitOnly = false, maxSizeMB = 0, company, requireDeveloper = false } = req.body;
-
-  try {
-    // Get list of previously deleted games to skip
-    const deletedGamesResult = await pool.query('SELECT id FROM deleted_games');
-    const deletedGameIds = new Set(deletedGamesResult.rows.map(r => r.id));
-    console.log(`Found ${deletedGameIds.size} previously deleted games to skip`);
-
-    // GameMonetize's category filter doesn't work reliably, so we fetch more and filter ourselves
-    const fetchCount = (category || portraitOnly) ? Math.min(count * 20, 5000) : Math.min(count, 5000);
-    let feedUrl = `https://gamemonetize.com/feed.php?format=0&type=mobile&num=${fetchCount}`;
-
-    // Add company filter if specified (developer filter)
-    if (company) {
-      feedUrl += `&company=${encodeURIComponent(company)}`;
-    }
-
-    console.log(`Fetching games from: ${feedUrl}`);
-
-    // Fetch games from GameMonetize
-    const response = await fetch(feedUrl);
-    let games = await response.json();
-
-    if (!Array.isArray(games) || games.length === 0) {
-      return res.status(400).json({ error: 'No games found from GameMonetize' });
-    }
-
-    // Filter out previously deleted games FIRST
-    let skippedDeleted = 0;
-    const beforeDeletedFilter = games.length;
-    games = games.filter(g => {
-      const gameId = `gm-${g.id}`;
-      if (deletedGameIds.has(gameId)) {
-        skippedDeleted++;
-        return false;
-      }
-      return true;
-    });
-    console.log(`After deleted filter: ${games.length} games (${skippedDeleted} were previously deleted)`);
-
-    // Filter out games without a developer if requireDeveloper is true
-    let skippedNoDeveloper = 0;
-    if (requireDeveloper) {
-      const beforeCount = games.length;
-      games = games.filter(g => g.company && g.company.trim() !== '');
-      skippedNoDeveloper = beforeCount - games.length;
-      console.log(`After developer filter: ${games.length} games (${skippedNoDeveloper} had no developer)`);
-    }
-
-    // Filter by category if specified (case-insensitive)
-    if (category) {
-      const categoryLower = category.toLowerCase();
-      games = games.filter(g => g.category && g.category.toLowerCase() === categoryLower);
-    }
-
-    // Filter portrait-only games (height > width) for vertical phone screens
-    if (portraitOnly) {
-      games = games.filter(g => {
-        const width = parseInt(g.width) || 800;
-        const height = parseInt(g.height) || 600;
-        return height > width; // Portrait = taller than wide
-      });
-      console.log(`After portrait filter: ${games.length} games`);
-    }
-
-    games = games.slice(0, count); // Limit to requested count
-
-    if (games.length === 0) {
-      return res.status(400).json({ error: 'No games found matching filters (most games have no developer listed)' });
-    }
-
-    // Filter by size if maxSizeMB is specified
-    const maxSizeBytes = maxSizeMB > 0 ? maxSizeMB * 1024 * 1024 : 0;
-    let skippedForSize = 0;
-
-    if (maxSizeBytes > 0) {
-      console.log(`Checking game sizes (max ${maxSizeMB}MB)... This may take a while.`);
-      const filteredGames = [];
-
-      for (const game of games) {
-        if (game.url) {
-          const size = await getFileSizeFromUrl(game.url);
-          if (size === null) {
-            // Unknown size - include it (can't verify)
-            filteredGames.push(game);
-          } else if (size <= maxSizeBytes) {
-            filteredGames.push(game);
-          } else {
-            skippedForSize++;
-            console.log(`Skipped ${game.title}: ${(size / 1024 / 1024).toFixed(1)}MB > ${maxSizeMB}MB`);
-          }
-        } else {
-          filteredGames.push(game);
-        }
-      }
-
-      games = filteredGames;
-      console.log(`After size filter: ${games.length} games (${skippedForSize} skipped for being too large)`);
-    }
-
-    if (games.length === 0) {
-      return res.status(400).json({ error: `No games found under ${maxSizeMB}MB (${skippedForSize} were too large)` });
-    }
-
-    console.log(`Found ${games.length} games, importing...`);
-
-    let imported = 0;
-    let skipped = 0;
-
-    for (const game of games) {
-      try {
-        // Generate a unique ID from GameMonetize ID
-        const gameId = `gm-${game.id}`;
-
-        // Map category to emoji icon
-        const categoryIcons = {
-          'Arcade': '🕹️',
-          'Puzzle': '🧩',
-          'Racing': '🏎️',
-          'Sports': '⚽',
-          'Action': '💥',
-          'Adventure': '🗺️',
-          'Strategy': '♟️',
-          'Hypercasual': '🎯',
-          'Girls': '👗',
-          'Boys': '🎮',
-          'Shooting': '🔫',
-          'Multiplayer': '👥',
-        };
-
-        const icon = categoryIcons[game.category] || '🎮';
-
-        // Generate a color based on category
-        const categoryColors = {
-          'Arcade': '#FF6B6B',
-          'Puzzle': '#4ECDC4',
-          'Racing': '#FFE66D',
-          'Sports': '#95E1D3',
-          'Action': '#F38181',
-          'Adventure': '#AA96DA',
-          'Strategy': '#6C5CE7',
-          'Hypercasual': '#FD79A8',
-          'Girls': '#FF85A2',
-          'Boys': '#74B9FF',
-          'Shooting': '#E17055',
-          'Multiplayer': '#00B894',
-        };
-
-        const color = categoryColors[game.category] || '#FF6B6B';
-
-        await pool.query(
-          `INSERT INTO games (id, name, description, icon, color, category, embed_url, thumbnail, developer) 
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) 
-           ON CONFLICT (id) DO NOTHING`,
-          [
-            gameId,
-            game.title,
-            game.description || '',
-            icon,
-            color,
-            (game.category || 'arcade').toLowerCase(),
-            game.url,
-            game.thumb,
-            company || game.company || null  // Use the filter company if specified, otherwise API company
-          ]
-        );
-        imported++;
-      } catch (e) {
-        skipped++;
-      }
-    }
-
-    const totalResult = await pool.query('SELECT COUNT(*) FROM games');
-
-    res.json({
-      success: true,
-      imported,
-      skipped,
-      skippedForSize: skippedForSize || 0,
-      skippedNoDeveloper: skippedNoDeveloper || 0,
-      skippedDeleted: skippedDeleted || 0,
-      totalGames: parseInt(totalResult.rows[0].count)
-    });
-  } catch (e) {
-    console.error('Import error:', e);
-    res.status(500).json({ error: 'Failed to import games: ' + e.message });
-  }
-});
 
 
-// Delete all large GameMonetize games (uses stored file_size from app reports)
-app.post('/api/admin/delete-large-games', async (req, res) => {
-  const { maxSizeMB = 10 } = req.body;
-  const maxSizeBytes = maxSizeMB * 1024 * 1024;
 
-  try {
-    // Find games with known file_size that exceed the limit
-    const largeGames = await pool.query(
-      "SELECT id, name, file_size FROM games WHERE file_size > $1",
-      [maxSizeBytes]
-    );
 
-    // Also get count of games with unknown size
-    const unknownSizeCount = await pool.query(
-      "SELECT COUNT(*) FROM games WHERE file_size IS NULL AND id LIKE 'gm-%'"
-    );
 
-    if (largeGames.rows.length === 0) {
-      const totalResult = await pool.query('SELECT COUNT(*) FROM games');
-      return res.json({
-        success: true,
-        deleted: 0,
-        remaining: parseInt(totalResult.rows[0].count),
-        unknownSize: parseInt(unknownSizeCount.rows[0].count),
-        message: 'No games found over ' + maxSizeMB + 'MB. ' + unknownSizeCount.rows[0].count + ' games have unknown size (need to be loaded in app first).'
-      });
-    }
 
-    // Delete large games and track them
-    for (const game of largeGames.rows) {
-      console.log('Deleting large game: ' + game.id + ' - ' + (game.file_size / 1024 / 1024).toFixed(1) + 'MB');
-      // Track in deleted_games so we don't re-import
-      await pool.query(
-        'INSERT INTO deleted_games (id, name, reason) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING',
-        [game.id, game.name, 'too_large']
-      );
-      await pool.query('DELETE FROM games WHERE id = $1', [game.id]);
-    }
 
-    const totalResult = await pool.query('SELECT COUNT(*) FROM games');
 
-    res.json({
-      success: true,
-      deleted: largeGames.rows.length,
-      remaining: parseInt(totalResult.rows[0].count),
-      unknownSize: parseInt(unknownSizeCount.rows[0].count)
-    });
-  } catch (e) {
-    console.error('Delete large games error:', e);
-    res.status(500).json({ error: 'Failed to delete large games: ' + e.message });
-  }
-});
-
-// Delete all GameMonetize games without a known developer
-app.post('/api/admin/delete-no-developer', async (req, res) => {
-  try {
-    // Find GameMonetize games without a developer
-    const noDeveloperGames = await pool.query(
-      "SELECT id, name FROM games WHERE id LIKE 'gm-%' AND (developer IS NULL OR developer = '')"
-    );
-
-    if (noDeveloperGames.rows.length === 0) {
-      const totalResult = await pool.query('SELECT COUNT(*) FROM games');
-      return res.json({
-        success: true,
-        deleted: 0,
-        remaining: parseInt(totalResult.rows[0].count),
-        message: 'No games found without a developer'
-      });
-    }
-
-    // Track deleted games so we don't re-import them
-    for (const game of noDeveloperGames.rows) {
-      await pool.query(
-        'INSERT INTO deleted_games (id, name, reason) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING',
-        [game.id, game.name, 'no_developer']
-      );
-    }
-
-    // Delete games without developer
-    const deleteResult = await pool.query(
-      "DELETE FROM games WHERE id LIKE 'gm-%' AND (developer IS NULL OR developer = '')"
-    );
-
-    const totalResult = await pool.query('SELECT COUNT(*) FROM games');
-
-    res.json({
-      success: true,
-      deleted: noDeveloperGames.rows.length,
-      remaining: parseInt(totalResult.rows[0].count)
-    });
-  } catch (e) {
-    console.error('Delete no-developer games error:', e);
-    res.status(500).json({ error: 'Failed to delete games: ' + e.message });
-  }
-});
-
-// Delete all games by a specific developer
-app.post('/api/admin/delete-by-developer', async (req, res) => {
-  const { developer } = req.body;
-
-  if (!developer) {
-    return res.status(400).json({ error: 'Developer name is required' });
-  }
-
-  try {
-    // Find games by this developer (case-insensitive)
-    const games = await pool.query(
-      "SELECT id, name FROM games WHERE LOWER(developer) = LOWER($1)",
-      [developer]
-    );
-
-    if (games.rows.length === 0) {
-      const totalResult = await pool.query('SELECT COUNT(*) FROM games');
-      return res.json({
-        success: true,
-        deleted: 0,
-        remaining: parseInt(totalResult.rows[0].count),
-        message: `No games found from developer "${developer}"`
-      });
-    }
-
-    // Track deleted games so we don't re-import them
-    for (const game of games.rows) {
-      await pool.query(
-        'INSERT INTO deleted_games (id, name, reason) VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING',
-        [game.id, game.name, `bad_developer:${developer}`]
-      );
-    }
-
-    // Delete games by developer
-    await pool.query(
-      "DELETE FROM games WHERE LOWER(developer) = LOWER($1)",
-      [developer]
-    );
-
-    const totalResult = await pool.query('SELECT COUNT(*) FROM games');
-
-    res.json({
-      success: true,
-      deleted: games.rows.length,
-      remaining: parseInt(totalResult.rows[0].count)
-    });
-  } catch (e) {
-    console.error('Delete by developer error:', e);
-    res.status(500).json({ error: 'Failed to delete games: ' + e.message });
-  }
-});
-
-// Get list of deleted games (for admin panel)
-app.get('/api/admin/deleted-games', async (req, res) => {
-  try {
-    const result = await pool.query(
-      'SELECT id, name, reason, deleted_at FROM deleted_games ORDER BY deleted_at DESC LIMIT 500'
-    );
-
-    // Group by reason
-    const byReason = {};
-    for (const game of result.rows) {
-      const reason = game.reason || 'unknown';
-      if (!byReason[reason]) byReason[reason] = 0;
-      byReason[reason]++;
-    }
-
-    res.json({
-      total: result.rows.length,
-      byReason,
-      games: result.rows
-    });
-  } catch (e) {
-    console.error('Get deleted games error:', e);
-    res.status(500).json({ error: 'Failed to get deleted games: ' + e.message });
-  }
-});
-
-// Clear deleted games list (allows re-importing)
-app.post('/api/admin/clear-deleted-games', async (req, res) => {
-  const { reason } = req.body; // Optional: only clear specific reason
-
-  try {
-    let result;
-    if (reason) {
-      result = await pool.query('DELETE FROM deleted_games WHERE reason = $1', [reason]);
-    } else {
-      result = await pool.query('DELETE FROM deleted_games');
-    }
-
-    res.json({
-      success: true,
-      cleared: result.rowCount,
-      message: reason ? `Cleared ${result.rowCount} games with reason "${reason}"` : `Cleared all ${result.rowCount} deleted games`
-    });
-  } catch (e) {
-    console.error('Clear deleted games error:', e);
-    res.status(500).json({ error: 'Failed to clear deleted games: ' + e.message });
-  }
-});
 
 // Get coin economy config
 app.get('/api/admin/coin-config', async (req, res) => {
@@ -1675,293 +1014,9 @@ app.post('/api/admin/coin-config', async (req, res) => {
   }
 });
 
-// Trigger GitHub Action to scan game sizes
-app.post('/api/admin/trigger-size-scan', async (req, res) => {
-  try {
-    const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
-    const GITHUB_REPO = 'FuckerXo2/gametok-backend';
 
-    if (!GITHUB_TOKEN) {
-      return res.status(500).json({ error: 'GitHub token not configured' });
-    }
 
-    // Ensure scan_progress row exists
-    await pool.query('INSERT INTO scan_progress (id) VALUES (1) ON CONFLICT (id) DO NOTHING');
 
-    // Reset progress in database
-    await pool.query(
-      `UPDATE scan_progress SET 
-        is_scanning = TRUE,
-        scanned_games = 0,
-        total_games = 0,
-        current_game = NULL,
-        started_at = NOW(),
-        updated_at = NOW()
-       WHERE id = 1`
-    );
-
-    // Trigger the workflow
-    const response = await fetch(
-      `https://api.github.com/repos/${GITHUB_REPO}/actions/workflows/scan-game-sizes.yml/dispatches`,
-      {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${GITHUB_TOKEN}`,
-          'Accept': 'application/vnd.github+json',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ ref: 'main' })
-      }
-    );
-
-    if (response.status === 204) {
-      res.json({ success: true, message: 'Game size scan triggered successfully' });
-    } else {
-      const error = await response.text();
-      await pool.query('UPDATE scan_progress SET is_scanning = FALSE WHERE id = 1');
-      res.status(500).json({ error: 'Failed to trigger scan: ' + error });
-    }
-  } catch (e) {
-    console.error('Trigger scan error:', e);
-    try {
-      await pool.query('UPDATE scan_progress SET is_scanning = FALSE WHERE id = 1');
-    } catch (e2) {
-      console.error('Failed to update scan progress:', e2);
-    }
-    res.status(500).json({ error: 'Failed to trigger scan: ' + e.message });
-  }
-});
-
-// Reset scan status AND cancel GitHub workflow
-app.post('/api/admin/reset-scan', async (req, res) => {
-  try {
-    const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
-    const GITHUB_REPO = 'FuckerXo2/gametok-backend';
-
-    let workflowCancelled = false;
-
-    // Try to cancel any running GitHub workflow
-    if (GITHUB_TOKEN) {
-      try {
-        // Get the latest running workflow
-        const runsResponse = await fetch(
-          `https://api.github.com/repos/${GITHUB_REPO}/actions/workflows/scan-game-sizes.yml/runs?status=in_progress&per_page=5`,
-          {
-            headers: {
-              'Authorization': `Bearer ${GITHUB_TOKEN}`,
-              'Accept': 'application/vnd.github+json',
-            }
-          }
-        );
-
-        if (runsResponse.ok) {
-          const runsData = await runsResponse.json();
-
-          // Cancel all in-progress runs
-          for (const run of (runsData.workflow_runs || [])) {
-            console.log(`Cancelling workflow run ${run.id}...`);
-            const cancelResponse = await fetch(
-              `https://api.github.com/repos/${GITHUB_REPO}/actions/runs/${run.id}/cancel`,
-              {
-                method: 'POST',
-                headers: {
-                  'Authorization': `Bearer ${GITHUB_TOKEN}`,
-                  'Accept': 'application/vnd.github+json',
-                }
-              }
-            );
-            if (cancelResponse.status === 202) {
-              workflowCancelled = true;
-              console.log(`Workflow run ${run.id} cancelled`);
-            }
-          }
-
-          // Also check for queued runs
-          const queuedResponse = await fetch(
-            `https://api.github.com/repos/${GITHUB_REPO}/actions/workflows/scan-game-sizes.yml/runs?status=queued&per_page=5`,
-            {
-              headers: {
-                'Authorization': `Bearer ${GITHUB_TOKEN}`,
-                'Accept': 'application/vnd.github+json',
-              }
-            }
-          );
-
-          if (queuedResponse.ok) {
-            const queuedData = await queuedResponse.json();
-            for (const run of (queuedData.workflow_runs || [])) {
-              console.log(`Cancelling queued workflow run ${run.id}...`);
-              await fetch(
-                `https://api.github.com/repos/${GITHUB_REPO}/actions/runs/${run.id}/cancel`,
-                {
-                  method: 'POST',
-                  headers: {
-                    'Authorization': `Bearer ${GITHUB_TOKEN}`,
-                    'Accept': 'application/vnd.github+json',
-                  }
-                }
-              );
-            }
-          }
-        }
-      } catch (ghError) {
-        console.error('Failed to cancel GitHub workflow:', ghError);
-      }
-    }
-
-    // Reset database status
-    await pool.query(`
-      UPDATE scan_progress SET 
-        is_scanning = FALSE, 
-        scanned_games = 0, 
-        total_games = 0, 
-        current_game = NULL,
-        updated_at = NOW() 
-      WHERE id = 1
-    `);
-
-    res.json({
-      success: true,
-      message: workflowCancelled ? 'Scan cancelled and status reset' : 'Scan status reset (no running workflow found)',
-      workflowCancelled
-    });
-  } catch (e) {
-    res.status(500).json({ error: 'Failed to reset scan: ' + e.message });
-  }
-});
-
-// Check GitHub Action workflow status
-app.get('/api/admin/scan-status', async (req, res) => {
-  try {
-    const GITHUB_TOKEN = process.env.GITHUB_TOKEN;
-    const GITHUB_REPO = 'FuckerXo2/gametok-backend';
-
-    if (!GITHUB_TOKEN) {
-      return res.json({ status: 'unknown', error: 'GitHub token not configured' });
-    }
-
-    // Get scan progress from database
-    const progressResult = await pool.query('SELECT * FROM scan_progress WHERE id = 1');
-    const progress = progressResult.rows[0] || { is_scanning: false, scanned_games: 0, total_games: 0, current_game: null };
-
-    // Get latest workflow runs for scan-game-sizes.yml
-    const response = await fetch(
-      `https://api.github.com/repos/${GITHUB_REPO}/actions/workflows/scan-game-sizes.yml/runs?per_page=1`,
-      {
-        headers: {
-          'Authorization': `Bearer ${GITHUB_TOKEN}`,
-          'Accept': 'application/vnd.github+json',
-        }
-      }
-    );
-
-    if (!response.ok) {
-      return res.json({
-        status: 'unknown',
-        error: 'Failed to fetch workflow status',
-        scannedGames: progress.scanned_games,
-        totalGames: progress.total_games,
-        currentGame: progress.current_game
-      });
-    }
-
-    const data = await response.json();
-
-    if (!data.workflow_runs || data.workflow_runs.length === 0) {
-      return res.json({
-        status: 'none',
-        message: 'No workflow runs found',
-        scannedGames: progress.scanned_games,
-        totalGames: progress.total_games,
-        currentGame: progress.current_game
-      });
-    }
-
-    const latestRun = data.workflow_runs[0];
-
-    // Map GitHub status to our status
-    let status = 'unknown';
-    if (latestRun.status === 'queued' || latestRun.status === 'in_progress') {
-      status = 'in_progress';
-    } else if (latestRun.status === 'completed') {
-      status = latestRun.conclusion === 'success' ? 'completed' : 'failed';
-      // Mark scan as complete in database
-      if (progress.is_scanning) {
-        await pool.query('UPDATE scan_progress SET is_scanning = FALSE, updated_at = NOW() WHERE id = 1');
-      }
-    }
-
-    res.json({
-      status,
-      runId: latestRun.id,
-      createdAt: latestRun.created_at,
-      updatedAt: latestRun.updated_at,
-      conclusion: latestRun.conclusion,
-      htmlUrl: latestRun.html_url,
-      scannedGames: progress.scanned_games,
-      totalGames: progress.total_games,
-      currentGame: progress.current_game
-    });
-  } catch (e) {
-    console.error('Check scan status error:', e);
-    res.json({ status: 'unknown', error: e.message });
-  }
-});
-
-// Delete all landscape GameMonetize games (re-fetch from API to check dimensions)
-app.post('/api/admin/delete-landscape-games', async (req, res) => {
-  try {
-    // Get all GameMonetize games from our database
-    const dbGames = await pool.query("SELECT id FROM games WHERE id LIKE 'gm-%'");
-    const gmIds = dbGames.rows.map(r => r.id.replace('gm-', ''));
-
-    if (gmIds.length === 0) {
-      return res.json({ success: true, deleted: 0, message: 'No GameMonetize games found' });
-    }
-
-    // Fetch game data from GameMonetize to get dimensions
-    const feedUrl = `https://gamemonetize.com/feed.php?format=0&type=mobile&num=5000`;
-    const response = await fetch(feedUrl);
-    const allGames = await response.json();
-
-    // Create a map of game ID -> dimensions
-    const gameMap = {};
-    for (const game of allGames) {
-      gameMap[game.id] = {
-        width: parseInt(game.width) || 800,
-        height: parseInt(game.height) || 600
-      };
-    }
-
-    // Find landscape games (width >= height)
-    const landscapeIds = [];
-    for (const gmId of gmIds) {
-      const dims = gameMap[gmId];
-      if (dims && dims.width >= dims.height) {
-        landscapeIds.push(`gm-${gmId}`);
-      }
-    }
-
-    if (landscapeIds.length === 0) {
-      return res.json({ success: true, deleted: 0, message: 'No landscape games found' });
-    }
-
-    // Delete landscape games
-    const placeholders = landscapeIds.map((_, i) => `$${i + 1}`).join(',');
-    await pool.query(`DELETE FROM games WHERE id IN (${placeholders})`, landscapeIds);
-
-    const totalResult = await pool.query('SELECT COUNT(*) FROM games');
-
-    res.json({
-      success: true,
-      deleted: landscapeIds.length,
-      remaining: parseInt(totalResult.rows[0].count)
-    });
-  } catch (e) {
-    console.error('Delete landscape error:', e);
-    res.status(500).json({ error: 'Failed to delete landscape games: ' + e.message });
-  }
-});
 
 // Delete a game from database
 app.delete('/api/admin/games/:id', async (req, res) => {
@@ -1978,27 +1033,6 @@ app.delete('/api/admin/games/:id', async (req, res) => {
   }
 });
 
-// Delete all external games (games with embed_url)
-app.delete('/api/admin/games-external/bulk', async (req, res) => {
-  try {
-    // First get count and list
-    const countResult = await pool.query('SELECT COUNT(*) as count FROM games WHERE embed_url IS NOT NULL');
-    const listResult = await pool.query('SELECT id, name, embed_url FROM games WHERE embed_url IS NOT NULL ORDER BY name');
-    
-    // Delete all external games
-    const deleteResult = await pool.query('DELETE FROM games WHERE embed_url IS NOT NULL RETURNING id, name');
-    
-    res.json({ 
-      success: true, 
-      deleted: deleteResult.rows.length,
-      games: deleteResult.rows,
-      message: `Deleted ${deleteResult.rows.length} external games`
-    });
-  } catch (e) {
-    console.error(e);
-    res.status(500).json({ error: 'Failed to delete external games' });
-  }
-});
 
 // Add a new game
 app.post('/api/admin/games', async (req, res) => {
@@ -2543,7 +1577,6 @@ const handleGamePublish = async (req, res) => {
 };
 
 app.post('/api/publish', handleGamePublish);
-app.post('/api/games/publish-web', handleGamePublish);
 
 // Get creator profile & dashboard stats
 app.get('/api/publish/creator/:handle', async (req, res) => {
@@ -2639,17 +1672,6 @@ app.use('/api/developer', (req, res, next) => (req.path === '/analytics/session'
 // Per-game developer routes additionally require owning the game.
 app.use('/api/developer/games/:id', requireOwnedGame);
 
-// Host a zipped web game build; the returned URL is then published like any game link.
-app.post('/api/developer/uploads',
-  express.raw({ type: ['application/zip', 'application/x-zip-compressed', 'application/octet-stream'], limit: MAX_ZIP_BYTES }),
-  handleGameUpload);
-// Bigger zips: the browser PUTs them straight to R2 with a signed URL, then asks us to unpack.
-app.post('/api/developer/uploads/start', handleGameUploadStart);
-app.post('/api/developer/uploads/:uploadId/finish', handleGameUploadFinish);
-// Any size: the browser PUTs each file straight to R2, then we check it and fix up its pages.
-app.post('/api/developer/uploads/files/start', handleGameFilesStart);
-app.post('/api/developer/uploads/files/:uploadId/finish', handleGameFilesFinish);
-
 // The game's server checks a player session here before trusting it (with the developer's
 // key, never from the browser). Test keys only accept test sessions and live keys only live
 // ones; a signed-in dashboard session accepts both.
@@ -2684,6 +1706,7 @@ app.post('/api/developer/sessions/verify', async (req, res) => {
     res.status(500).json({ error: 'Could not verify session' });
   }
 });
+
 
 // Developer server side of matches. Reading a match needs your key; reporting a result also
 // needs an HMAC signature with the results secret issued with that key:
@@ -3057,28 +2080,6 @@ app.post('/api/developer/games', async (req, res) => {
   }
 });
 
-// 3. Get game detail, status, generated AI prompt, and verification checklist
-// Admin (behind requireAdmin): creators auto-created by the old zero-signup publish flow.
-// They have no login of any kind, so nobody can manage their games.
-app.get('/api/admin/orphan-creators', async (req, res) => {
-  try {
-    const result = await pool.query(
-      `SELECT u.id, u.username, u.display_name, u.created_at,
-         COALESCE(json_agg(json_build_object('id', g.id, 'name', g.name, 'plays', g.plays, 'embedUrl', g.embed_url))
-           FILTER (WHERE g.id IS NOT NULL), '[]') AS games
-       FROM users u
-       LEFT JOIN games g ON g.developer = u.id::text OR g.developer = u.username
-       WHERE u.token IS NULL AND u.email IS NULL AND u.password IS NULL AND u.oauth_id IS NULL
-         AND u.bio LIKE 'Indie game developer on GameTok.%'
-       GROUP BY u.id
-       ORDER BY u.created_at DESC`
-    );
-    res.json({ success: true, count: result.rows.length, creators: result.rows });
-  } catch (err) {
-    console.error('[Admin] Orphan creators error:', err);
-    res.status(500).json({ error: 'Failed to list orphan creators' });
-  }
-});
 
 // Unpublish a game. requireDeveloper + requireOwnedGame (mounted above) guarantee the
 // caller owns req.game.
@@ -3465,7 +2466,6 @@ const handleGameScreenshotCapture = async (req, res) => {
 };
 
 app.post('/api/developer/games/:id/screenshot', handleGameScreenshotCapture);
-app.post('/api/games/:id/capture-thumbnail', handleGameScreenshotCapture);
 
 
 // Get all games for admin (not randomized)
@@ -3617,43 +2617,6 @@ app.get('/api/games', async (req, res) => {
  * Skips anything already categorised, so it can be run in batches and resumed, and never
  * overwrites a creator's own pick.
  */
-app.post('/api/admin/backfill-categories', async (req, res) => {
-  const limit = Math.min(parseInt(req.query.limit) || 25, 200);
-  const dryRun = String(req.query.dryRun || '') === '1';
-  try {
-    const pending = await pool.query(
-      `SELECT g.id, g.name, g.description, ag.prompt
-       FROM games g
-       LEFT JOIN ai_games ag ON g.embed_url = ('/api/ai/play/' || ag.id::text)
-       WHERE NOT EXISTS (SELECT 1 FROM game_categories gc WHERE gc.game_id = g.id)
-       ORDER BY g.created_at DESC
-       LIMIT $1`,
-      [limit]
-    );
-
-    const results = [];
-    for (const row of pending.rows) {
-      const { categories, source } = await classifyGame({
-        title: row.name,
-        prompt: row.prompt,
-        description: row.description,
-      });
-      if (categories.length && !dryRun) {
-        await setGameCategories(pool, row.id, categories, source);
-      }
-      results.push({ id: row.id, name: row.name, categories, source });
-    }
-
-    const remaining = await pool.query(
-      `SELECT COUNT(*)::int AS c FROM games g
-       WHERE NOT EXISTS (SELECT 1 FROM game_categories gc WHERE gc.game_id = g.id)`
-    );
-    res.json({ processed: results.length, dryRun, remaining: remaining.rows[0].c, results });
-  } catch (e) {
-    console.error('[categories] backfill failed:', e.message);
-    res.status(500).json({ error: e.message });
-  }
-});
 
 /** The category nav. Counts let the client hide empty categories. */
 app.get('/api/categories', async (_req, res) => {
@@ -3876,197 +2839,6 @@ app.get('/api/games/discover-lanes', async (req, res) => {
   }
 });
 
-app.get('/api/games/discover-debug', async (req, res) => {
-  const limit = Math.min(parseInt(req.query.limit) || 25, 100);
-  const rawTab = String(req.query.tab || 'Explore').trim();
-  const normalizedTab = ['Explore', 'Games', 'Horror', 'Quiz', 'Roleplay'].includes(rawTab) ? rawTab : 'Explore';
-
-  try {
-    const result = await pool.query(
-      `WITH score_activity AS (
-         SELECT
-           game_id,
-           COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '3 days') AS recent_score_events,
-           COUNT(DISTINCT user_id) FILTER (WHERE created_at >= NOW() - INTERVAL '3 days' AND user_id IS NOT NULL) AS recent_unique_scorers,
-           COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours') * 5 +
-           COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '3 days') * 2 +
-           COUNT(DISTINCT user_id) FILTER (WHERE created_at >= NOW() - INTERVAL '3 days' AND user_id IS NOT NULL) * 3 AS recent_activity_score
-         FROM scores
-         GROUP BY game_id
-       ),
-       discover_pool AS (
-         SELECT
-           g.*,
-           u.id AS creator_id,
-           u.display_name AS creator_display_name,
-           u.verified AS creator_verified,
-           u.avatar AS creator_avatar,
-           u.username AS creator_username,
-           COALESCE(sa.recent_score_events, 0) AS recent_score_events,
-           COALESCE(sa.recent_unique_scorers, 0) AS recent_unique_scorers,
-           COALESCE(sa.recent_activity_score, 0) AS recent_activity_score,
-           EXTRACT(EPOCH FROM (NOW() - g.created_at)) / 3600.0 AS age_hours,
-           (
-             COALESCE(g.classification_confidence, 0) * 35 +
-             LEAST(COALESCE(g.plays, 0) / 4000.0, 28) +
-             COALESCE(sa.recent_activity_score, 0) +
-             CASE
-               WHEN g.created_at >= NOW() - INTERVAL '3 days' THEN 14
-               WHEN g.created_at >= NOW() - INTERVAL '7 days' THEN 8
-               WHEN g.created_at >= NOW() - INTERVAL '21 days' THEN 4
-               ELSE 0
-             END
-           ) AS discover_score,
-           (
-             COALESCE(sa.recent_activity_score, 0) * 1.9 +
-             LEAST(COALESCE(g.plays, 0) / 8000.0, 16) +
-             CASE
-               WHEN g.created_at >= NOW() - INTERVAL '3 days' THEN 12
-               WHEN g.created_at >= NOW() - INTERVAL '7 days' THEN 6
-               ELSE 0
-             END
-           ) AS rising_score,
-           (
-             CASE
-               WHEN g.created_at >= NOW() - INTERVAL '24 hours' THEN 24
-               WHEN g.created_at >= NOW() - INTERVAL '3 days' THEN 18
-               WHEN g.created_at >= NOW() - INTERVAL '7 days' THEN 10
-               WHEN g.created_at >= NOW() - INTERVAL '21 days' THEN 4
-               ELSE 0
-             END +
-             COALESCE(sa.recent_activity_score, 0) * 0.9 +
-             COALESCE(g.classification_confidence, 0) * 10
-           ) AS fresh_score,
-           (
-             COALESCE(g.classification_confidence, 0) * 18 +
-             LEAST(COALESCE(g.plays, 0) / 5000.0, 22) +
-             CASE
-               WHEN g.created_at <= NOW() - INTERVAL '7 days' THEN 8
-               WHEN g.created_at <= NOW() - INTERVAL '3 days' THEN 4
-               ELSE 0
-             END
-           ) AS evergreen_score,
-           (
-             COALESCE(g.classification_confidence, 0) * 22 +
-             LEAST(COALESCE(g.plays, 0) / 14000.0, 10) +
-             CASE
-               WHEN g.created_at <= NOW() - INTERVAL '7 days' THEN 12
-               WHEN g.created_at <= NOW() - INTERVAL '3 days' THEN 6
-               ELSE 0
-             END +
-             GREATEST(0, 12 - LEAST(COALESCE(sa.recent_activity_score, 0), 12))
-           ) AS sleeper_score,
-           (
-             COALESCE(g.classification_confidence, 0) * 30 +
-             LEAST(COALESCE(g.plays, 0) / 7000.0, 16) +
-             COALESCE(sa.recent_activity_score, 0) * 0.7 +
-             CASE
-               WHEN COALESCE(g.primary_tab, 'Explore') = 'Roleplay' THEN 6
-               WHEN COALESCE(g.primary_tab, 'Explore') = 'Horror' THEN 4
-               ELSE 0
-             END +
-             CASE
-               WHEN COALESCE(g.subcategory, '') IN ('romance', 'fantasy', 'immersive_world', 'school_drama', 'psychological', 'creative_tool', 'experimental', 'geography', 'trivia', 'anime') THEN 8
-               ELSE 0
-             END
-           ) AS featured_score,
-           (
-             COALESCE(g.classification_confidence, 0) * 26 +
-             LEAST(COALESCE(g.plays, 0) / 9000.0, 14) +
-             CASE
-               WHEN COALESCE(g.primary_tab, 'Explore') = 'Roleplay' THEN 12
-               ELSE 0
-             END +
-             CASE
-               WHEN COALESCE(g.subcategory, '') IN ('immersive_world', 'fantasy', 'school_drama', 'romance', 'boyfriend', 'girlfriend') THEN 16
-               ELSE 0
-             END +
-             CASE
-               WHEN g.created_at <= NOW() - INTERVAL '3 days' THEN 6
-               ELSE 0
-             END
-           ) AS worldbuilding_score
-         FROM games g
-         LEFT JOIN ai_games ag ON g.embed_url = ('/api/ai/play/' || ag.id::text)
-         LEFT JOIN users u ON u.id::text = COALESCE(NULLIF(g.developer, ''), ag.user_id::text)
-         LEFT JOIN score_activity sa ON sa.game_id = g.id
-         WHERE
-           (g.multiplayer_only = FALSE OR g.multiplayer_only IS NULL) AND (g.status IS NULL OR g.status = 'published') AND
-           ($1 = 'Explore' OR COALESCE(g.primary_tab, 'Explore') = $1)
-       ),
-       ranked AS (
-         SELECT
-           *,
-           ROW_NUMBER() OVER (ORDER BY discover_score DESC, plays DESC, created_at DESC) AS discover_rank,
-           ROW_NUMBER() OVER (ORDER BY rising_score DESC, discover_score DESC, plays DESC, created_at DESC) AS rising_rank,
-           ROW_NUMBER() OVER (ORDER BY fresh_score DESC, discover_score DESC, plays DESC, created_at DESC) AS fresh_rank,
-           ROW_NUMBER() OVER (ORDER BY sleeper_score DESC, evergreen_score DESC, discover_score DESC, created_at DESC) AS sleeper_rank,
-           ROW_NUMBER() OVER (ORDER BY evergreen_score DESC, discover_score DESC, plays DESC, created_at DESC) AS evergreen_rank,
-           ROW_NUMBER() OVER (ORDER BY featured_score DESC, discover_score DESC, plays DESC, created_at DESC) AS featured_rank,
-           ROW_NUMBER() OVER (ORDER BY worldbuilding_score DESC, evergreen_score DESC, discover_score DESC, plays DESC, created_at DESC) AS worldbuilding_rank
-         FROM discover_pool
-       )
-       SELECT * FROM ranked
-       ORDER BY discover_rank ASC
-       LIMIT $2`,
-      [normalizedTab, limit],
-    );
-
-    const games = result.rows.map((row) => {
-      const laneMemberships = [];
-      if (row.rising_rank <= limit) laneMemberships.push('rising');
-      if (row.fresh_rank <= limit) laneMemberships.push('fresh');
-      if (row.sleeper_rank <= limit) laneMemberships.push('sleepers');
-      if (row.evergreen_rank <= limit) laneMemberships.push('evergreen');
-      if (row.featured_rank <= limit) laneMemberships.push('featured');
-      if (row.worldbuilding_rank <= limit) laneMemberships.push('worldbuilding');
-
-      return {
-        game: formatGame(row),
-        scores: {
-          discover: Number(row.discover_score || 0),
-          rising: Number(row.rising_score || 0),
-          fresh: Number(row.fresh_score || 0),
-          sleepers: Number(row.sleeper_score || 0),
-          evergreen: Number(row.evergreen_score || 0),
-          featured: Number(row.featured_score || 0),
-          worldbuilding: Number(row.worldbuilding_score || 0),
-        },
-        ranks: {
-          discover: row.discover_rank,
-          rising: row.rising_rank,
-          fresh: row.fresh_rank,
-          sleepers: row.sleeper_rank,
-          evergreen: row.evergreen_rank,
-          featured: row.featured_rank,
-          worldbuilding: row.worldbuilding_rank,
-        },
-        laneMemberships,
-        signals: {
-          primaryTab: row.primary_tab || 'Explore',
-          category: row.category || null,
-          subcategory: row.subcategory || null,
-          interactionType: row.interaction_type || null,
-          classificationConfidence: row.classification_confidence ?? null,
-          recentScoreEvents: row.recent_score_events ?? 0,
-          recentUniqueScorers: row.recent_unique_scorers ?? 0,
-          recentActivityScore: row.recent_activity_score ?? 0,
-          plays: row.plays ?? 0,
-          ageHours: Number(row.age_hours || 0),
-        },
-      };
-    });
-
-    res.json({
-      tab: normalizedTab,
-      count: games.length,
-      games,
-    });
-  } catch (e) {
-    console.error('Discover debug error:', e);
-    res.status(500).json({ error: 'Server error' });
-  }
-});
 
 // Search games - searches full database
 const normalizeSearchQuery = (value = '') =>
@@ -4180,202 +2952,6 @@ app.get('/api/games/top', async (req, res) => {
   }
 });
 
-app.get('/api/games/trending-summary', async (req, res) => {
-  const forDevice = platformSql(req);
-  const limit = Math.min(parseInt(req.query.limit) || 5, 10);
-  const rawTab = String(req.query.tab || 'Explore').trim();
-  const normalizedTab = ['Explore', 'Games', 'Horror', 'Quiz', 'Roleplay'].includes(rawTab) ? rawTab : 'Explore';
-
-  try {
-    const [searchHeatResult, creatorsRisingResult, gamesPoppingResult, topSearchesResult, topCreatorsResult, topGamesResult] = await Promise.all([
-      pool.query(
-        `SELECT COUNT(*)::int AS total
-         FROM search_events
-         WHERE created_at > NOW() - INTERVAL '14 days'`
-      ),
-      pool.query(
-        `WITH score_activity AS (
-           SELECT
-             game_id,
-             COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours') * 5 +
-             COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '3 days') * 2 +
-             COUNT(DISTINCT user_id) FILTER (WHERE created_at >= NOW() - INTERVAL '3 days' AND user_id IS NOT NULL) * 3 AS recent_activity_score
-           FROM scores
-           GROUP BY game_id
-         )
-         SELECT COUNT(DISTINCT u.id)::int AS total
-         FROM games g
-         LEFT JOIN ai_games ag ON g.embed_url = ('/api/ai/play/' || ag.id::text)
-         LEFT JOIN users u ON u.id::text = COALESCE(NULLIF(g.developer, ''), ag.user_id::text)
-         LEFT JOIN score_activity sa ON sa.game_id = g.id
-	         WHERE u.id IS NOT NULL
-	           AND (g.multiplayer_only = FALSE OR g.multiplayer_only IS NULL) AND (g.status IS NULL OR g.status = 'published')${forDevice}
-	           AND ag.id IS NOT NULL
-	           AND ($1 = 'Explore' OR COALESCE(g.primary_tab, 'Explore') = $1)
-           AND COALESCE(sa.recent_activity_score, 0) > 0`,
-        [normalizedTab]
-      ),
-      pool.query(
-        `WITH score_activity AS (
-           SELECT
-             game_id,
-             COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours') * 5 +
-             COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '3 days') * 2 +
-             COUNT(DISTINCT user_id) FILTER (WHERE created_at >= NOW() - INTERVAL '3 days' AND user_id IS NOT NULL) * 3 AS recent_activity_score
-           FROM scores
-           GROUP BY game_id
-         )
-         SELECT COUNT(*)::int AS total
-	         FROM games g
-	         LEFT JOIN ai_games ag ON g.embed_url = ('/api/ai/play/' || ag.id::text)
-	         LEFT JOIN score_activity sa ON sa.game_id = g.id
-	         WHERE (g.multiplayer_only = FALSE OR g.multiplayer_only IS NULL) AND (g.status IS NULL OR g.status = 'published')${forDevice}
-	           AND ag.id IS NOT NULL
-	           AND ($1 = 'Explore' OR COALESCE(g.primary_tab, 'Explore') = $1)
-           AND (
-             COALESCE(sa.recent_activity_score, 0) > 0 OR
-             g.created_at >= NOW() - INTERVAL '7 days'
-           )`,
-        [normalizedTab]
-      ),
-      pool.query(
-        `SELECT normalized_query, MIN(query) AS display_query, COUNT(*)::int AS search_count
-         FROM search_events
-         WHERE created_at > NOW() - INTERVAL '14 days'
-           AND LENGTH(normalized_query) >= 2
-         GROUP BY normalized_query
-         ORDER BY search_count DESC, MAX(created_at) DESC
-         LIMIT $1`,
-        [limit]
-      ),
-      pool.query(
-        `WITH score_activity AS (
-           SELECT
-             game_id,
-             COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours') * 5 +
-             COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '3 days') * 2 +
-             COUNT(DISTINCT user_id) FILTER (WHERE created_at >= NOW() - INTERVAL '3 days' AND user_id IS NOT NULL) * 3 AS recent_activity_score
-           FROM scores
-           GROUP BY game_id
-         ),
-         creator_pool AS (
-           SELECT
-             u.id,
-             u.username,
-             u.display_name,
-             u.avatar,
-             COUNT(g.id)::int AS game_count,
-             COALESCE(SUM(g.plays), 0)::int AS total_plays,
-             COALESCE(SUM(sa.recent_activity_score), 0)::int AS recent_activity_score,
-             (
-               COALESCE(SUM(sa.recent_activity_score), 0) * 1.8 +
-               LEAST(COALESCE(SUM(g.plays), 0) / 6000.0, 18) +
-               COUNT(g.id) * 1.5
-             ) AS creator_score
-           FROM games g
-           LEFT JOIN ai_games ag ON g.embed_url = ('/api/ai/play/' || ag.id::text)
-           LEFT JOIN users u ON u.id::text = COALESCE(NULLIF(g.developer, ''), ag.user_id::text)
-           LEFT JOIN score_activity sa ON sa.game_id = g.id
-	           WHERE u.id IS NOT NULL
-	             AND (g.multiplayer_only = FALSE OR g.multiplayer_only IS NULL) AND (g.status IS NULL OR g.status = 'published')${forDevice}
-	             AND ag.id IS NOT NULL
-	             AND ($1 = 'Explore' OR COALESCE(g.primary_tab, 'Explore') = $1)
-           GROUP BY u.id, u.username, u.display_name, u.avatar
-         )
-         SELECT *
-         FROM creator_pool
-         ORDER BY creator_score DESC, total_plays DESC, game_count DESC
-         LIMIT $2`,
-        [normalizedTab, limit]
-      ),
-      pool.query(
-        `WITH score_activity AS (
-           SELECT
-             game_id,
-             COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours') * 5 +
-             COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '3 days') * 2 +
-             COUNT(DISTINCT user_id) FILTER (WHERE created_at >= NOW() - INTERVAL '3 days' AND user_id IS NOT NULL) * 3 AS recent_activity_score
-           FROM scores
-           GROUP BY game_id
-         ),
-         discover_pool AS (
-           SELECT
-             g.*,
-             u.id AS creator_id,
-             u.display_name AS creator_display_name,
-           u.verified AS creator_verified,
-           u.avatar AS creator_avatar,
-             u.username AS creator_username,
-             COALESCE(sa.recent_activity_score, 0) AS recent_activity_score,
-             (
-               COALESCE(g.classification_confidence, 0) * 35 +
-               LEAST(COALESCE(g.plays, 0) / 4000.0, 28) +
-               COALESCE(sa.recent_activity_score, 0) +
-               CASE
-                 WHEN g.created_at >= NOW() - INTERVAL '3 days' THEN 14
-                 WHEN g.created_at >= NOW() - INTERVAL '7 days' THEN 8
-                 WHEN g.created_at >= NOW() - INTERVAL '21 days' THEN 4
-                 ELSE 0
-               END
-             ) AS discover_score,
-             (
-               COALESCE(sa.recent_activity_score, 0) * 1.9 +
-               LEAST(COALESCE(g.plays, 0) / 8000.0, 16) +
-               CASE
-                 WHEN g.created_at >= NOW() - INTERVAL '3 days' THEN 12
-                 WHEN g.created_at >= NOW() - INTERVAL '7 days' THEN 6
-                 ELSE 0
-               END
-             ) AS rising_score
-           FROM games g
-           LEFT JOIN ai_games ag ON g.embed_url = ('/api/ai/play/' || ag.id::text)
-           LEFT JOIN users u ON u.id::text = COALESCE(NULLIF(g.developer, ''), ag.user_id::text)
-           LEFT JOIN score_activity sa ON sa.game_id = g.id
-	           WHERE (g.multiplayer_only = FALSE OR g.multiplayer_only IS NULL) AND (g.status IS NULL OR g.status = 'published')${forDevice}
-	             AND ag.id IS NOT NULL
-	             AND ($1 = 'Explore' OR COALESCE(g.primary_tab, 'Explore') = $1)
-         )
-         SELECT *
-         FROM discover_pool
-         ORDER BY rising_score DESC, discover_score DESC, plays DESC, created_at DESC
-         LIMIT $2`,
-        [normalizedTab, limit]
-      ),
-    ]);
-
-    res.json({
-      tab: normalizedTab,
-      pulses: {
-        searchHeat: Number(searchHeatResult.rows[0]?.total || 0),
-        creatorsRising: Number(creatorsRisingResult.rows[0]?.total || 0),
-        gamesPopping: Number(gamesPoppingResult.rows[0]?.total || 0),
-      },
-      topSearches: topSearchesResult.rows.map((row) => ({
-        query: row.display_query,
-        normalizedQuery: row.normalized_query,
-        count: Number(row.search_count || 0),
-      })),
-      topCreators: topCreatorsResult.rows.map((row) => ({
-        id: row.id,
-        username: row.username,
-        displayName: row.display_name,
-        avatar: row.avatar || null,
-        gameCount: Number(row.game_count || 0),
-        totalPlays: Number(row.total_plays || 0),
-        recentActivityScore: Number(row.recent_activity_score || 0),
-      })),
-      topGames: topGamesResult.rows.map((row) => ({
-        game: formatGame(row),
-        recentActivityScore: Number(row.recent_activity_score || 0),
-        discoverScore: Number(row.discover_score || 0),
-        risingScore: Number(row.rising_score || 0),
-      })),
-    });
-  } catch (e) {
-    console.error('Trending summary error:', e);
-    res.status(500).json({ error: 'Server error' });
-  }
-});
 
 app.get('/api/games/search', async (req, res) => {
   const forDevice = platformSql(req);
@@ -4430,23 +3006,6 @@ app.get('/api/games/search', async (req, res) => {
   }
 });
 
-// Get multiplayer games only (for Connect screen)
-app.get('/api/games/multiplayer', async (req, res) => {
-  const limit = parseInt(req.query.limit) || 50;
-  const offset = parseInt(req.query.offset) || 0;
-
-  try {
-    const result = await pool.query(
-      'SELECT * FROM games WHERE multiplayer_only = TRUE ORDER BY plays DESC, name ASC LIMIT $1 OFFSET $2',
-      [limit, offset]
-    );
-    const countResult = await pool.query('SELECT COUNT(*) FROM games WHERE multiplayer_only = TRUE');
-    res.json({ games: result.rows.map(formatGame), total: parseInt(countResult.rows[0].count) });
-  } catch (e) {
-    console.error('Get multiplayer games error:', e);
-    res.status(500).json({ error: 'Server error' });
-  }
-});
 
 app.get('/api/games/:id', async (req, res) => {
   try {
@@ -4853,10 +3412,6 @@ app.post('/api/games/:id/play', async (req, res) => {
   // Every response carries the session id, so the client can report time played to it.
   const reply = (body) => res.json({ ...body, sessionId, cooldownMinutes });
   try {
-    const notifyCountedPlay = (userId = null, anonymous = false) => {
-      notifications.notifyGamePlayed(req.params.id, userId, anonymous)
-        .catch(e => console.log('[Notifications] Play notify error:', e));
-    };
 
     const shouldCountByCooldown = async (lastPlayedAt) => {
       const cooldownResult = await pool.query(
@@ -4891,7 +3446,6 @@ app.post('/api/games/:id/play', async (req, res) => {
     if (!token) {
       if (!clientId) {
         await pool.query('UPDATE games SET plays = plays + 1 WHERE id = $1', [req.params.id]);
-        notifyCountedPlay(null, true);
         return reply({ success: true, counted: true, mode: 'anonymous-no-client' });
       }
 
@@ -4907,7 +3461,6 @@ app.post('/api/games/:id/play', async (req, res) => {
           [clientId, req.params.id],
         );
         await pool.query('UPDATE games SET plays = plays + 1 WHERE id = $1', [req.params.id]);
-        notifyCountedPlay(null, true);
         return reply({ success: true, counted: true, mode: 'anonymous' });
       }
 
@@ -4921,7 +3474,6 @@ app.post('/api/games/:id/play', async (req, res) => {
           [clientId, req.params.id],
         );
         await pool.query('UPDATE games SET plays = plays + 1 WHERE id = $1', [req.params.id]);
-        notifyCountedPlay(null, true);
         return reply({ success: true, counted: true, mode: 'anonymous' });
       }
 
@@ -4936,7 +3488,6 @@ app.post('/api/games/:id/play', async (req, res) => {
     if (userResult.rows.length === 0) {
       if (!clientId) {
         await pool.query('UPDATE games SET plays = plays + 1 WHERE id = $1', [req.params.id]);
-        notifyCountedPlay(null, true);
         return reply({ success: true, counted: true, mode: 'anonymous-fallback-no-client' });
       }
 
@@ -4952,7 +3503,6 @@ app.post('/api/games/:id/play', async (req, res) => {
           [clientId, req.params.id],
         );
         await pool.query('UPDATE games SET plays = plays + 1 WHERE id = $1', [req.params.id]);
-        notifyCountedPlay(null, true);
         return reply({ success: true, counted: true, mode: 'anonymous-fallback' });
       }
 
@@ -4966,7 +3516,6 @@ app.post('/api/games/:id/play', async (req, res) => {
           [clientId, req.params.id],
         );
         await pool.query('UPDATE games SET plays = plays + 1 WHERE id = $1', [req.params.id]);
-        notifyCountedPlay(null, true);
         return reply({ success: true, counted: true, mode: 'anonymous-fallback' });
       }
 
@@ -4991,7 +3540,6 @@ app.post('/api/games/:id/play', async (req, res) => {
       );
       await pool.query('UPDATE games SET plays = plays + 1 WHERE id = $1', [req.params.id]);
       await pool.query('UPDATE users SET games_played = COALESCE(games_played, 0) + 1 WHERE id = $1', [userId]);
-      notifyCountedPlay(userId, false);
       return reply({ success: true, counted: true, mode: 'user' });
     }
 
@@ -5007,7 +3555,6 @@ app.post('/api/games/:id/play', async (req, res) => {
       );
       await pool.query('UPDATE games SET plays = plays + 1 WHERE id = $1', [req.params.id]);
       await pool.query('UPDATE users SET games_played = COALESCE(games_played, 0) + 1 WHERE id = $1', [userId]);
-      notifyCountedPlay(userId, false);
       return reply({ success: true, counted: true, mode: 'user' });
     }
 
@@ -5066,34 +3613,6 @@ app.post('/api/games/:id/sessions/:sessionId', async (req, res) => {
   }
 });
 
-// Report game file size (called from app when game loads OR from scanner)
-app.post('/api/games/:id/size', async (req, res) => {
-  const { sizeBytes, gameName, totalGames } = req.body;
-  if (!sizeBytes || typeof sizeBytes !== 'number') {
-    return res.status(400).json({ error: 'sizeBytes required' });
-  }
-
-  try {
-    await pool.query('UPDATE games SET file_size = $1 WHERE id = $2', [sizeBytes, req.params.id]);
-
-    // Update scan progress if this is from the scanner
-    if (totalGames) {
-      await pool.query(
-        `UPDATE scan_progress SET 
-          scanned_games = scanned_games + 1,
-          total_games = $1,
-          current_game = $2,
-          updated_at = NOW()
-         WHERE id = 1`,
-        [totalGames, gameName || req.params.id]
-      );
-    }
-
-    res.json({ success: true });
-  } catch (e) {
-    res.status(500).json({ error: 'Server error' });
-  }
-});
 
 // ============================================
 // GAME PROGRESS / CLOUD SAVES
@@ -5862,9 +4381,6 @@ app.post('/api/likes', async (req, res) => {
       `, [userId]);
 
       res.json({ liked: true, likeCount: newLikeCount });
-
-      notifications.notifyGameLiked(gameId, userId)
-        .catch(e => console.log('[Notifications] Like notify error:', e));
     }
   } catch (e) {
     res.status(500).json({ error: 'Server error' });
@@ -6833,12 +5349,6 @@ const getStreakMultiplier = (streak) => {
   return 1;
 };
 
-// Daily login bonus based on streak
-const getDailyBonus = (streak) => {
-  const baseBonus = 50;
-  const multiplier = getStreakMultiplier(streak);
-  return Math.floor(baseBonus * multiplier);
-};
 
 // Helper to ensure user has gamification records
 const ensureUserGamification = async (userId) => {
@@ -6889,85 +5399,6 @@ const awardXP = async (userId, amount) => {
   return { xp: newXp, level };
 };
 
-// Check and unlock achievements
-const checkAchievements = async (userId) => {
-  const unlocked = [];
-
-  // Get user stats
-  const userResult = await pool.query('SELECT games_played FROM users WHERE id = $1', [userId]);
-  const user = userResult.rows[0];
-
-  const pointsResult = await pool.query('SELECT lifetime_earned FROM user_points WHERE user_id = $1', [userId]);
-  const points = pointsResult.rows[0] || { lifetime_earned: 0 };
-
-  const streakResult = await pool.query('SELECT current_streak, longest_streak FROM user_streaks WHERE user_id = $1', [userId]);
-  const streak = streakResult.rows[0] || { current_streak: 0, longest_streak: 0 };
-
-  const levelResult = await pool.query('SELECT level FROM user_levels WHERE user_id = $1', [userId]);
-  const levelData = levelResult.rows[0] || { level: 1 };
-
-  const savesResult = await pool.query('SELECT COUNT(*) FROM saved_games WHERE user_id = $1', [userId]);
-  const saves = parseInt(savesResult.rows[0].count);
-
-  const followersResult = await pool.query('SELECT COUNT(*) FROM followers WHERE following_id = $1', [userId]);
-  const followers = parseInt(followersResult.rows[0].count);
-
-  const likesGivenResult = await pool.query('SELECT COUNT(*) FROM likes WHERE user_id = $1', [userId]);
-  const likesGiven = parseInt(likesGivenResult.rows[0].count);
-
-  // Get all achievements user hasn't unlocked yet
-  const achievements = await pool.query(`
-    SELECT a.* FROM achievements a
-    WHERE a.id NOT IN (SELECT achievement_id FROM user_achievements WHERE user_id = $1)
-  `, [userId]);
-
-  for (const achievement of achievements.rows) {
-    let shouldUnlock = false;
-
-    switch (achievement.type) {
-      case 'games_played':
-        shouldUnlock = user.games_played >= achievement.threshold;
-        break;
-      case 'streak':
-        shouldUnlock = Math.max(streak.current_streak, streak.longest_streak) >= achievement.threshold;
-        break;
-      case 'level':
-        shouldUnlock = levelData.level >= achievement.threshold;
-        break;
-      case 'saves':
-        shouldUnlock = saves >= achievement.threshold;
-        break;
-      case 'followers':
-        shouldUnlock = followers >= achievement.threshold;
-        break;
-      case 'likes_given':
-        shouldUnlock = likesGiven >= achievement.threshold;
-        break;
-      case 'lifetime_points':
-        shouldUnlock = points.lifetime_earned >= achievement.threshold;
-        break;
-    }
-
-    if (shouldUnlock) {
-      await pool.query(`
-        INSERT INTO user_achievements (user_id, achievement_id) VALUES ($1, $2)
-        ON CONFLICT DO NOTHING
-      `, [userId, achievement.id]);
-
-      // Award achievement rewards
-      if (achievement.reward_points > 0) {
-        await awardPoints(userId, achievement.reward_points, 'achievement', `Unlocked: ${achievement.name}`);
-      }
-      if (achievement.reward_xp > 0) {
-        await awardXP(userId, achievement.reward_xp);
-      }
-
-      unlocked.push(achievement);
-    }
-  }
-
-  return unlocked;
-};
 
 // ============================================
 // GAMIFICATION SYSTEM REMOVED
@@ -6978,90 +5409,6 @@ const checkAchievements = async (userId) => {
 // SEED GAMES
 // ============================================
 
-const seedGames = async () => {
-	  // Legacy seed list for old manually embedded games. Disabled unless
-	  // ALLOW_LEGACY_RESEED=true so it cannot pollute AI-game discovery.
-  const games = [
-    // Puzzle
-    { id: '2048', name: '2048', description: 'Swipe to merge tiles!', icon: '🔢', color: '#edc22e', category: 'puzzle' },
-    { id: '2048-v2', name: '2048 Classic', description: 'Original 2048!', icon: '🔢', color: '#edc22e', category: 'puzzle' },
-    { id: 'tetris', name: 'Tetris', description: 'Stack falling blocks!', icon: '🧱', color: '#00d4ff', category: 'puzzle' },
-    { id: 'hextris', name: 'Hextris', description: 'Hexagonal Tetris!', icon: '⬡', color: '#9b59b6', category: 'puzzle' },
-    { id: 'hextris-v2', name: 'Hextris Pro', description: 'Advanced hex puzzle!', icon: '⬡', color: '#8e44ad', category: 'puzzle' },
-    { id: 'memory-match', name: 'Memory Match', description: 'Find matching pairs!', icon: '🃏', color: '#9b59b6', category: 'puzzle' },
-    { id: 'block-blast', name: 'Block Blast', description: 'Blast blocks!', icon: '🟦', color: '#3498db', category: 'puzzle' },
-    { id: 'color-match', name: 'Color Match', description: 'Match colors!', icon: '🎨', color: '#f39c12', category: 'puzzle' },
-    { id: 'simon-says', name: 'Simon Says', description: 'Remember pattern!', icon: '🔴', color: '#e91e63', category: 'puzzle' },
-    { id: 'number-tap', name: 'Number Tap', description: 'Tap in order!', icon: '🔢', color: '#1abc9c', category: 'puzzle' },
-
-    // Arcade
-    { id: 'breakout', name: 'Breakout', description: 'Break the bricks!', icon: '🧱', color: '#e74c3c', category: 'arcade' },
-    { id: 'snake-io', name: 'Snake.io', description: 'Grow your snake!', icon: '🐍', color: '#00d4ff', category: 'arcade' },
-    { id: 'piano-tiles', name: 'Piano Tiles', description: 'Tap black tiles!', icon: '🎹', color: '#1a1a2e', category: 'arcade' },
-    { id: 'tower-blocks-3d', name: 'Tower Blocks 3D', description: '3D block stacking!', icon: '🧱', color: '#3498db', category: 'arcade' },
-
-    // Casual
-    { id: 'flappy-bird', name: 'Flappy Bird', description: 'Tap to flap!', icon: '🐦', color: '#70c5ce', category: 'casual' },
-    { id: 'doodle-jump', name: 'Doodle Jump', description: 'Jump up!', icon: '🐸', color: '#8bc34a', category: 'casual' },
-    { id: 'crossy-road', name: 'Crossy Road', description: 'Cross safely!', icon: '🐔', color: '#8bc34a', category: 'casual' },
-    { id: 'bubble-pop', name: 'Bubble Pop', description: 'Pop bubbles!', icon: '🫧', color: '#00bcd4', category: 'casual' },
-    { id: 'ball-bounce', name: 'Ball Bounce', description: 'Bounce!', icon: '🏀', color: '#ff5722', category: 'casual' },
-    { id: 'towermaster', name: 'Tower Master', description: 'Build towers!', icon: '🗼', color: '#f39c12', category: 'casual' },
-    { id: 'rock-paper-scissors', name: 'Rock Paper Scissors', description: 'Classic game!', icon: '✊', color: '#9b59b6', category: 'casual' },
-
-    // Action
-    { id: 'fruit-slicer', name: 'Fruit Slicer', description: 'Swipe to slice!', icon: '🍉', color: '#ff6b6b', category: 'action' },
-    { id: 'geometry-dash', name: 'Geometry Dash', description: 'Tap to jump!', icon: '⬛', color: '#00d4ff', category: 'action' },
-    { id: 'whack-a-mole', name: 'Whack-a-Mole', description: 'Tap the moles!', icon: '🐹', color: '#8b4513', category: 'action' },
-    { id: 'aim-trainer', name: 'Aim Trainer', description: 'Test reflexes!', icon: '🎯', color: '#e74c3c', category: 'action' },
-    { id: 'tap-tap-dash', name: 'Tap Tap Dash', description: 'Tap to turn!', icon: '👆', color: '#3498db', category: 'action' },
-
-    // Sports
-    { id: 'basketball', name: 'Basketball', description: 'Shoot hoops!', icon: '🏀', color: '#f39c12', category: 'sports' },
-    { id: 'basketball-3d', name: 'Basketball 3D', description: 'Swipe to shoot hoops!', icon: '🏀', color: '#ff6600', category: 'sports' },
-
-    // Strategy
-    { id: 'connect4', name: 'Connect 4', description: 'Connect four in a row!', icon: '🔴', color: '#e74c3c', category: 'strategy' },
-    { id: 'tic-tac-toe', name: 'Tic Tac Toe', description: 'X and O!', icon: '⭕', color: '#9b59b6', category: 'strategy' },
-
-    // Retro
-    { id: 'pong', name: 'Pong', description: 'Classic paddle!', icon: '🏓', color: '#00d4ff', category: 'retro' },
-
-    // Action - Tomb of the Mask levels (self-hosted)
-    { id: 'tomb-of-mask-1', name: 'Tomb of the Mask', description: 'Swipe to escape!', icon: '💀', color: '#1a1a2e', category: 'action' },
-    { id: 'tomb-of-mask-2', name: 'Tomb of the Mask', description: 'Swipe to escape!', icon: '💀', color: '#1a1a2e', category: 'action' },
-    { id: 'tomb-of-mask-3', name: 'Tomb of the Mask', description: 'Swipe to escape!', icon: '💀', color: '#1a1a2e', category: 'action' },
-    { id: 'tomb-of-mask-4', name: 'Tomb of the Mask', description: 'Swipe to escape!', icon: '💀', color: '#1a1a2e', category: 'action' },
-
-    // GameMonetize Embeds (these actually work!)
-    {
-      id: 'gm-test-game', name: 'Stack Run', description: 'Smash through platforms!', icon: '🔴', color: '#FF6B6B', category: 'arcade',
-      embedUrl: 'https://html5.gamemonetize.co/rex0qifhxf6n3jluvsgqkr84t7rp9260/'
-    },
-    {
-      id: 'gm-phone-evolution', name: 'Phone Evolution', description: 'Evolve your phone!', icon: '📱', color: '#4CAF50', category: 'casual',
-      embedUrl: 'https://html5.gamemonetize.co/v1phpjsgnw87qulbci0gzlxzxxvla41t/'
-    },
-  ];
-
-	  // Upsert only. Never delete user-created or AI-published games here.
-  for (const g of games) {
-    await pool.query(
-      `INSERT INTO games (id, name, description, icon, color, category, embed_url) 
-       VALUES ($1, $2, $3, $4, $5, $6, $7) 
-       ON CONFLICT (id) DO UPDATE SET 
-         name = EXCLUDED.name,
-         description = EXCLUDED.description,
-         icon = EXCLUDED.icon,
-         color = EXCLUDED.color,
-         category = EXCLUDED.category,
-         embed_url = EXCLUDED.embed_url`,
-      [g.id, g.name, g.description, g.icon, g.color, g.category, g.embedUrl || null]
-    );
-  }
-
-  console.log(`[Seed] Synced ${games.length} games (removed games not in list)`);
-};
 
 // ============================================
 // STORIES ENDPOINTS
@@ -7358,46 +5705,7 @@ app.post('/api/notifications/register-anonymous', async (req, res) => {
   }
 });
 
-// Debug: Check push tokens in DB
-app.get('/api/notifications/debug', async (req, res) => {
-  try {
-    const result = await pool.query('SELECT user_id, token, created_at FROM push_tokens ORDER BY created_at DESC LIMIT 20');
-    res.json({
-      totalTokens: result.rows.length,
-      tokens: result.rows.map(r => ({
-        userId: r.user_id,
-        token: r.token.substring(0, 30) + '...',
-        createdAt: r.created_at
-      }))
-    });
-  } catch (e) {
-    res.status(500).json({ error: e.message });
-  }
-});
 
-// Test: Send a test push notification to yourself
-app.post('/api/notifications/test', async (req, res) => {
-  const token = req.headers.authorization?.replace('Bearer ', '');
-  if (!token) return res.status(401).json({ error: 'Not authenticated' });
-
-  try {
-    const userResult = await pool.query('SELECT id, username FROM users WHERE token = $1', [token]);
-    if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
-    const user = userResult.rows[0];
-
-    await notifications.sendPushNotification(
-      [user.id],
-      '🎮 GameTok',
-      'Push notifications are working! 🔔',
-      { type: 'test', action: 'test' },
-      { action: 'test', bypassThrottle: true, inApp: false }
-    );
-    res.json({ success: true, message: `Test notification sent to ${user.username}` });
-  } catch (e) {
-    console.error('Test notification error:', e);
-    res.status(500).json({ error: e.message });
-  }
-});
 
 // Unregister push token
 app.post('/api/notifications/unregister', async (req, res) => {
@@ -7421,27 +5729,6 @@ app.post('/api/notifications/unregister', async (req, res) => {
   }
 });
 
-// Admin: blast test notification to ALL registered devices
-app.post('/api/admin/test-push', async (req, res) => {
-  try {
-    const result = await pool.query('SELECT DISTINCT user_id FROM push_tokens');
-    const userIds = result.rows.map(r => r.user_id);
-    if (userIds.length === 0) return res.json({ success: false, message: 'No push tokens registered' });
-
-    await notifications.sendPushNotification(
-      userIds,
-      '🎮 GameTOK',
-      'Push notifications are working! 🔔🎉',
-      { type: 'test', action: 'test' },
-      { action: 'test', bypassThrottle: true, inApp: false }
-    );
-
-    res.json({ success: true, message: `Test sent to ${userIds.length} users` });
-  } catch (e) {
-    console.error('Admin test push error:', e);
-    res.status(500).json({ error: e.message });
-  }
-});
 
 // ============================================
 // MULTIPLAYER ENDPOINTS
@@ -7521,8 +5808,9 @@ const start = async () => {
     console.log(`🎮 GameTok API running on port ${PORT} with PostgreSQL`);
     // the Shop's item pictures (src/avatar-pictures.js): a minute after a new version starts, it asks itself to make
     // any that are missing or out of date. As a request, so Cloud Run gives it CPU (between requests it has almost none).
-    if (process.env.K_SERVICE) setTimeout(() => {
-      fetch(`${process.env.SELF_URL || 'https://gametok-backend-267787411422.us-central1.run.app'}/api/avatar/pictures/render`, { method: 'POST', signal: AbortSignal.timeout(290000) })
+    if (process.env.K_SERVICE) setTimeout(async () => {
+      const key = crypto.createHash('sha256').update('pictures:' + await getSessionSigningSecret()).digest('hex');
+      fetch(`${process.env.SELF_URL || 'https://gametok-backend-267787411422.us-central1.run.app'}/api/avatar/pictures/render`, { method: 'POST', headers: { 'x-internal-key': key }, signal: AbortSignal.timeout(290000) })
         .then((r) => r.json()).then((r) => console.log('[Pictures] after start:', JSON.stringify(r))).catch((e) => console.warn('[Pictures] after start:', e.message));
     }, 60000);
   });
@@ -7572,7 +5860,6 @@ const start = async () => {
       try {
         console.log('🔄 Initializing database and running migrations...');
         await initDB();
-        await seedPosts();
         await runMigrations();
         await runGamificationMigrations();
         await runLeaderboardMigration();
@@ -7599,98 +5886,11 @@ const start = async () => {
     }
   })();
 
-  // ============================================
-  // SCHEDULED NOTIFICATIONS (daily, with per-user throttles inside notifications.js)
-  // ============================================
-  const ONE_DAY = 24 * 60 * 60 * 1000;
-
-  // Helper: send re-engagement to anonymous users (no account)
-  const sendAnonymousReEngagement = async () => {
-    try {
-      // Get anonymous tokens that haven't been seen recently and were not pinged today.
-      const result = await pool.query(
-        `SELECT token FROM anonymous_push_tokens 
-         WHERE last_seen_at < NOW() - INTERVAL '24 hours'
-           AND (last_notified_at IS NULL OR last_notified_at < NOW() - INTERVAL '24 hours')
-         LIMIT 100`
-      );
-      if (result.rows.length === 0) return;
-
-      const messages = [
-        { title: '🎮 Come back and play!', body: 'New games are waiting for you. Tap to play!' },
-        { title: '🎯 Quick game?', body: 'Just 5 minutes. You know you want to!' },
-        { title: '✨ New games just dropped!', body: 'Check out the latest games on GameTOK!' },
-        { title: '🏆 Can you beat the top score?', body: 'Challenge yourself. Tap to play!' },
-      ];
-      const msg = messages[Math.floor(Math.random() * messages.length)];
-
-      const expo = new (await import('expo-server-sdk')).Expo();
-      const pushMessages = result.rows
-        .filter(r => expo.constructor.isExpoPushToken(r.token))
-        .map(r => ({
-          to: r.token,
-          sound: 'default',
-          title: msg.title,
-          body: msg.body,
-          data: { type: 're-engagement', action: 'anonymous_inactive' },
-          badge: 1,
-        }));
-
-      if (pushMessages.length > 0) {
-        const chunks = expo.chunkPushNotifications(pushMessages);
-        for (const chunk of chunks) {
-          await expo.sendPushNotificationsAsync(chunk);
-        }
-        await pool.query(
-          `UPDATE anonymous_push_tokens
-           SET last_notified_at = NOW()
-           WHERE token = ANY($1::text[])`,
-          [pushMessages.map(message => message.to)]
-        );
-        console.log(`[Scheduler] Sent re-engagement to ${pushMessages.length} anonymous users`);
-      }
-    } catch (e) {
-      console.error('[Scheduler] Anonymous re-engagement error:', e);
-    }
-  };
-
-  setInterval(async () => {
-    console.log('[Scheduler] Running re-engagement notifications...');
-    try {
-      await notifications.sendDailyInactiveNotifications();
-      await notifications.sendDailyRewardNotifications();
-      await notifications.sendTrendingGameSuggestions();
-      await sendAnonymousReEngagement();
-      console.log('[Scheduler] Re-engagement notifications sent');
-    } catch (e) {
-      console.error('[Scheduler] Error:', e);
-    }
-  }, ONE_DAY);
-
   // App Store / Google Play downloads for the admin site: checked every 30 minutes, fetched every 6 hours.
   setInterval(() => {
     maybeSyncStoreStats(pool).catch((e) => console.error('[StoreStats] error:', e.message));
   }, 30 * 60 * 1000);
 
-  // New games push: checked every 15 minutes; announceNewGames itself only sends in the Lagos
-  // evening, once a day, and only when games went live that day.
-  setInterval(() => {
-    announceNewGames(pool).catch((e) => console.error('[NewGamesPush] error:', e.message));
-  }, 15 * 60 * 1000);
-
-  if (process.env.RUN_NOTIFICATION_STARTUP_CHECK === 'true') {
-    setTimeout(async () => {
-      console.log('[Scheduler] Initial re-engagement check...');
-      try {
-        await notifications.sendDailyInactiveNotifications();
-        await notifications.sendDailyRewardNotifications();
-        await notifications.sendTrendingGameSuggestions();
-        await sendAnonymousReEngagement();
-      } catch (e) {
-        console.error('[Scheduler] Initial run error:', e);
-      }
-    }, 10 * 60 * 1000);
-  }
 };
 
 start().catch(console.error);

@@ -135,12 +135,13 @@ process.stdout.write(`${files.length} uploaded\n`);
 let uploadedThumbnailUrl = null;
 if (thumbnailArg && fs.existsSync(thumbnailArg)) {
   const thumbExt = path.extname(thumbnailArg).toLowerCase() || '.jpg';
-  const thumbKey = `web-games/${gameId}/thumb${thumbExt}`;
+  const thumbBody = fs.readFileSync(thumbnailArg);   // (its own name per image: the old one's cached for a year)
+  const thumbKey = `web-games/${gameId}/thumb-${crypto.createHash('sha256').update(thumbBody).digest('hex').slice(0, 10)}${thumbExt}`;
   if (!dryRun) {
     await s3.send(new PutObjectCommand({
       Bucket: process.env.R2_BUCKET_NAME,
       Key: thumbKey,
-      Body: fs.readFileSync(thumbnailArg),
+      Body: thumbBody,
       ContentType: mimeTypes[thumbExt] || 'image/jpeg',
       CacheControl: 'public, max-age=31536000, immutable',
     }));
@@ -157,12 +158,19 @@ const pool = new pg.Pool({
 try {
   const fileSize = files.reduce((total, file) => total + fs.statSync(file.fullPath).size, 0);
   if (preserveMetadata) {
+    // (--creator here sets who owns the game, e.g. GameTok's own games: their server key may then check its sessions)
+    let owner = null;
+    if (creator) {
+      const c = await pool.query('SELECT id::text FROM users WHERE username = $1', [creator]);
+      if (!c.rowCount) throw new Error(`Creator @${creator} does not exist`);
+      owner = c.rows[0].id;
+    }
     const result = await pool.query(
       `UPDATE games
-       SET embed_url = $2, file_size = $3
+       SET embed_url = $2, file_size = $3, developer = COALESCE($4, developer), thumbnail = COALESCE($5, thumbnail)
        WHERE id = $1
        RETURNING id`,
-      [gameId, embedUrl, fileSize],
+      [gameId, embedUrl, fileSize, owner, uploadedThumbnailUrl],
     );
     if (!result.rowCount) {
       throw new Error(`Cannot preserve metadata: game ${gameId} does not exist`);

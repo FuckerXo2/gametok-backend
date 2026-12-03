@@ -12,7 +12,6 @@
 //
 // Sub-navigation inside a category is New and Trending only — there are no sub-genres.
 
-import { callDeepSeekFlashJson } from './deepseek-text-client.js';
 
 
 /** The canonical set. `slug` is what the API and URLs use; `label` is what people see. */
@@ -78,45 +77,6 @@ export function heuristicCategories(text) {
         if (hits.length >= MAX_CATEGORIES) break;
     }
     return hits;
-}
-
-const SYSTEM_PROMPT = `You categorise browser games for a game discovery feed.
-
-Pick 1-3 categories from EXACTLY this list (use the slug, lowercase, verbatim):
-${CATEGORIES.map((c) => `- ${c.slug} (${c.label})`).join('\n')}
-
-Rules:
-- Pick the categories a player browsing for this game would actually look under.
-- Categories overlap freely: a zombie shooter is both "action" and "horror".
-- Pick fewer rather than padding to 3. One correct category beats three vague ones.
-- If nothing fits well, return an empty array rather than guessing.
-
-Respond with JSON only: {"categories": ["slug", ...]}`;
-
-/**
- * Classify a game from what the creator asked for and what got built.
- * Never throws — categorisation failing must not block a publish.
- */
-export async function classifyGame({ title, prompt, description } = {}) {
-    const text = [title, prompt, description].filter(Boolean).join('\n').slice(0, 2000);
-    if (!text.trim()) return { categories: [], source: 'none' };
-
-    try {
-        const result = await callDeepSeekFlashJson({
-            systemPrompt: SYSTEM_PROMPT,
-            messages: [{ role: 'user', content: text }],
-            maxTokens: 120,
-            temperature: 0.2,
-        });
-
-        const categories = normalizeCategories(result?.categories);
-        if (categories.length) return { categories, source: 'ai' };
-    } catch (e) {
-        console.warn('[categories] AI classification failed, falling back to keywords:', e.message);
-    }
-
-    const fallback = normalizeCategories(heuristicCategories(text));
-    return { categories: fallback, source: fallback.length ? 'heuristic' : 'none' };
 }
 
 /**
