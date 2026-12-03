@@ -36,7 +36,9 @@ const BUNDLE_ID = 'com.olasubomi.gametok';
 // which app sells which items (Apple's bundle id): a purchase only counts in the app it was made for
 const APP_OF = Object.fromEntries([...Object.keys(TOKBUX_PACKS).map((k) => [k, BUNDLE_ID]), ...Object.keys(NRFC_PACKS).map((k) => [k, 'com.olasubomi.norulesfc'])]);
 const OUR_APPS = new Set(Object.values(APP_OF));
-const PACKAGE = 'com.vogeza';
+// Google Play: the Pixil app's package, and No Rules FC's own app (each sells only its own packs)
+const PACKAGE = 'com.vogeza', NRFC_PACKAGE = 'com.olasubomi.norulesfc';
+const PLAY_APP_OF = Object.fromEntries([...Object.keys(TOKBUX_PACKS).map((k) => [k, PACKAGE]), ...Object.keys(NRFC_PACKS).map((k) => [k, NRFC_PACKAGE])]);
 // Apple Root CA - G3 (www.apple.com/certificateauthority), the root every App Store signature chains up to
 const APPLE_ROOT_G3_SHA256 = '63343ABFB89A6A03EBB57E9B3F5FA7BE7C4F5C756F3017B3A8C488C3653E9179';
 // marker extensions Apple puts in the signing certificate and its intermediate (DER-encoded OIDs)
@@ -88,9 +90,9 @@ function playClient() {
   play = new GoogleAuth({ credentials, scopes: ['https://www.googleapis.com/auth/androidpublisher'] }).getClient();
   return play;
 }
-const PLAY = `https://androidpublisher.googleapis.com/androidpublisher/v3/applications/${PACKAGE}`;
-async function playApi(method, url) {
-  try { return (await (await playClient()).request({ method, url: PLAY + url })).data; }
+const PLAY = 'https://androidpublisher.googleapis.com/androidpublisher/v3/applications/';
+async function playApi(method, url, pkg = PACKAGE) {
+  try { return (await (await playClient()).request({ method, url: PLAY + pkg + url })).data; }
   catch (e) { const err = new Error(`Play ${e.response?.status}: ${e.response?.data?.error?.message || e.message}`); err.status = e.response?.status; throw err; }
 }
 
@@ -121,15 +123,17 @@ let voidedAt = 0;
 export async function checkPlayRefunds() {
   if (Date.now() - voidedAt < 3600e3) return;
   voidedAt = Date.now();
-  try {
-    const since = Date.now() - 29 * 86400e3;   // Play keeps 30 days
-    for (let token = ''; ;) {
-      const r = await playApi('GET', `/purchases/voidedpurchases?startTime=${since}&maxResults=1000${token ? `&token=${encodeURIComponent(token)}` : ''}`);
-      for (const v of r.voidedPurchases || []) if (v.orderId) await refund('play', v.orderId);
-      token = r.tokenPagination?.nextPageToken;
-      if (!token) break;
-    }
-  } catch (e) { console.warn('[TokBux] Play refunds check:', e.message); }
+  const since = Date.now() - 29 * 86400e3;   // Play keeps 30 days
+  for (const pkg of [PACKAGE, NRFC_PACKAGE]) {
+    try {
+      for (let token = ''; ;) {
+        const r = await playApi('GET', `/purchases/voidedpurchases?startTime=${since}&maxResults=1000${token ? `&token=${encodeURIComponent(token)}` : ''}`, pkg);
+        for (const v of r.voidedPurchases || []) if (v.orderId) await refund('play', v.orderId);
+        token = r.tokenPagination?.nextPageToken;
+        if (!token) break;
+      }
+    } catch (e) { console.warn(`[TokBux] Play refunds check (${pkg}):`, e.message); }
+  }
 }
 
 const router = express.Router();
@@ -153,15 +157,15 @@ router.post('/verify', async (req, res) => {
       return res.json({ ok: true, credited: balance !== null });
     }
     if (platform === 'android') {
-      if (APP_OF[productId] !== BUNDLE_ID) return res.status(400).json({ error: 'Unknown pack' });   // (No Rules FC isn't on Google Play yet)
+      const pkg = PLAY_APP_OF[productId];
       let p;
-      try { p = await playApi('GET', `/purchases/products/${encodeURIComponent(productId)}/tokens/${encodeURIComponent(token)}`); }
+      try { p = await playApi('GET', `/purchases/products/${encodeURIComponent(productId)}/tokens/${encodeURIComponent(token)}`, pkg); }
       catch (e) { console.warn('[TokBux] Play purchase rejected:', e.message); return res.status(e.status >= 500 ? 502 : 400).json({ error: 'That purchase could not be checked' }); }
       if (p.purchaseState !== 0) return res.status(400).json({ error: p.purchaseState === 2 ? 'That purchase is still pending' : 'That purchase was cancelled' });
       if (p.obfuscatedExternalAccountId && p.obfuscatedExternalAccountId !== userId) return res.status(400).json({ error: 'That purchase belongs to another account' });
       const balance = await credit('play', p.orderId, userId, productId, p.purchaseType === 0);   // purchaseType 0: a license tester
       // consumed, so the pack can be bought again (the app also finishes it; whichever is first)
-      if (p.consumptionState === 0) await playApi('POST', `/purchases/products/${encodeURIComponent(productId)}/tokens/${encodeURIComponent(token)}:consume`).catch(() => {});
+      if (p.consumptionState === 0) await playApi('POST', `/purchases/products/${encodeURIComponent(productId)}/tokens/${encodeURIComponent(token)}:consume`, pkg).catch(() => {});
       checkPlayRefunds();
       return res.json({ ok: true, credited: balance !== null });
     }
