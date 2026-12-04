@@ -54,6 +54,30 @@ steps:
       - '--min-instances'
       - '0'
 
+  # The same image in London (europe-west2), next to the database (Supabase, London) and GameTok online. The first
+  # time, the London service doesn't exist yet: it gets the Iowa service's settings (env vars) copied over, so nothing
+  # is typed by hand. After that its own settings are kept. Iowa stays deployed (above) for app builds that still
+  # use its address, until they're gone. (2026-12-05)
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -e
+        LONDON=https://gametok-backend-267787411422.europe-west2.run.app
+        EXTRA=""
+        if ! gcloud run services describe gametok-backend --region europe-west2 >/dev/null 2>&1; then
+          gcloud run services describe gametok-backend --region us-central1 --format=json > /tmp/svc.json
+          python3 -c "import json; d=json.load(open('/tmp/svc.json')); env=d['spec']['template']['spec']['containers'][0].get('env',[]); out={e['name']:e['value'] for e in env if 'value' in e}; [out.pop(k,None) for k in ('SELF_URL','PUBLIC_API_ORIGIN','PUBLIC_API_URL','PORT')]; json.dump(out, open('/tmp/env.json','w')); print('copied', len(out), 'settings from Iowa'); print('NOT copied (secrets, add by hand):', [e['name'] for e in env if 'value' not in e])"
+          EXTRA="--env-vars-file=/tmp/env.json"
+        fi
+        gcloud run deploy gametok-backend --image gcr.io/$PROJECT_ID/gametok-backend:$COMMIT_SHA \
+          --region europe-west2 --platform managed --allow-unauthenticated --port 3000 --memory 2Gi --cpu 1 \
+          --timeout 300 --max-instances 50 --min-instances 0 $$EXTRA
+        gcloud run services update gametok-backend --region europe-west2 \
+          --update-env-vars SELF_URL=$$LONDON,PUBLIC_API_ORIGIN=$$LONDON,PUBLIC_API_URL=$$LONDON
+        rm -f /tmp/svc.json /tmp/env.json
+
   # (No Rules FC's own server, nrfc-online, is retired: its matches run on GameTok online, games/gametok-online)
 
 images:
