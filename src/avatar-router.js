@@ -82,8 +82,9 @@ for (const [game, items] of Object.entries(GAME_ITEMS))
 // is sold like any game item (so the app's buy popup needs no update), and renting one gives '<game>:<hero>' (and its
 // aliases: every game) until it runs out. Renting again adds the time on. Priced by the hero's tier, kept high on
 // purpose (the first, cheaper try was turned down). Heroes bought for good before this stay owned.
-export const RENT_DAYS = [1, 7, 30];
-export const RENT_PRICES = { 500: [150, 600, 1500], 800: [250, 900, 2200], 1200: [350, 1300, 3200] };
+// (2026-12-05: 30 days dropped, 3 days added; running 30-day rentals keep their time)
+export const RENT_DAYS = [1, 3, 7];
+export const RENT_PRICES = { 500: [150, 350, 600], 800: [250, 550, 900], 1200: [350, 800, 1300] };
 const RENT_ID = /^([a-z0-9-]+):([a-z0-9]+)~(\d+)d$/;
 for (const game of Object.keys(GAME_ITEMS))
   for (const [hero, p] of Object.entries(CHARACTER_PRICES))

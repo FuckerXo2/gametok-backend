@@ -129,8 +129,8 @@ for (const [id, v] of [['Kimono_Hakama-top', 2]]) items.find((i) => i.id === id)
 // characters: No Rules FC's heroes, worn in every game (bought here or in the game: one purchase owns both)
 export const CHARACTERS = { webster: 'Webster', bako: 'Bako', flare: 'Flare', nightbat: 'Nightbat', lanthorn: 'Lanthorn',
   koku: 'Koku', vegar: 'Vegar', ironclad: 'Ironclad', supremo: 'Supremo', thorn: 'Thorn', yujin: 'Yujin', bulk: 'Bulk', ramrod: 'Ramrod' };
-export const CHARACTER_PRICES = { webster: 500, bako: 500, flare: 500, nightbat: 500, lanthorn: 500, koku: 800, vegar: 800, ironclad: 800,
-  supremo: 800, thorn: 800, yujin: 1200, bulk: 1200, ramrod: 800 };
+export const CHARACTER_PRICES = { webster: 500, bako: 500, flare: 500, nightbat: 500, lanthorn: 500, koku: 1200, vegar: 1200, ironclad: 800,
+  supremo: 1200, thorn: 1200, yujin: 800, bulk: 800, ramrod: 800 };
 // a picture's version (the server renders it again: src/avatar-pictures.js); characters start at 3, their first
 // server-made pictures (standing in the idle)
 const PIC = { bulk: 5, supremo: 4, yujin: 4, thorn: 4, webster: 4 };   // 2026-11-28: Bulk blue; warrior/ninja idles now real Mixamo
