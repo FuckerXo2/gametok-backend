@@ -88,7 +88,7 @@ function broadcastJobs() { const msg = frame(JSON.stringify({ t: 'jobs', l: jobL
 // Who's playing: a GameTok player session, checked with the GameTok backend using our developer
 // key (GAMETOK_API_KEY, never sent to players). With no key set (local testing) players are
 // taken at their word, as before.
-const GT_API = process.env.GAMETOK_API_URL || 'https://gametok-backend-267787411422.us-central1.run.app/api';
+const GT_API = process.env.GAMETOK_API_URL || 'https://gametok-backend-267787411422.europe-west2.run.app/api';
 const GT_KEY = process.env.GAMETOK_API_KEY || '';
 async function verifySession(session) {
   if (!GT_KEY) return { dev: true };

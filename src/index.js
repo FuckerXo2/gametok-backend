@@ -1197,7 +1197,7 @@ async function requireOwnedGame(req, res, next) {
 // browser enforces. CSP frame-ancestors wins over X-Frame-Options when both are present.
 const EMBED_PARENT_ORIGIN = 'https://gametok.co';
 // Where uploaded HTML games are served from. gametok.co/api/* is the website, not the API.
-const PUBLIC_API_ORIGIN = process.env.PUBLIC_API_ORIGIN || 'https://gametok-backend-267787411422.us-central1.run.app';
+const PUBLIC_API_ORIGIN = process.env.PUBLIC_API_ORIGIN || 'https://gametok-backend-267787411422.europe-west2.run.app';
 
 function frameAncestorsAllows(sources, parentOrigin, gameOrigin) {
   const parent = new URL(parentOrigin);
@@ -5853,7 +5853,7 @@ const start = async () => {
     // any that are missing or out of date. As a request, so Cloud Run gives it CPU (between requests it has almost none).
     if (process.env.K_SERVICE) setTimeout(async () => {
       const key = crypto.createHash('sha256').update('pictures:' + await getSessionSigningSecret()).digest('hex');
-      fetch(`${process.env.SELF_URL || 'https://gametok-backend-267787411422.us-central1.run.app'}/api/avatar/pictures/render`, { method: 'POST', headers: { 'x-internal-key': key }, signal: AbortSignal.timeout(290000) })
+      fetch(`${process.env.SELF_URL || 'https://gametok-backend-267787411422.europe-west2.run.app'}/api/avatar/pictures/render`, { method: 'POST', headers: { 'x-internal-key': key }, signal: AbortSignal.timeout(290000) })
         .then((r) => r.json()).then((r) => console.log('[Pictures] after start:', JSON.stringify(r))).catch((e) => console.warn('[Pictures] after start:', e.message));
     }, 60000);
   });
