@@ -2509,6 +2509,8 @@ app.get('/api/games', async (req, res) => {
   const category = isValidCategory(req.query.category)
     ? String(req.query.category).trim().toLowerCase()
     : null;
+  // ?listed=1: only the games on the Pixil app (games.listed). Older app builds don't send it.
+  const listedOnly = req.query.listed === '1' ? ' AND g.listed = TRUE' : '';
 
   try {
     const params = [limit, offset];
@@ -2546,7 +2548,7 @@ app.get('/api/games', async (req, res) => {
          LEFT JOIN users u ON u.id::text = COALESCE(NULLIF(g.developer, ''), ag.user_id::text)
          WHERE (g.multiplayer_only = FALSE OR g.multiplayer_only IS NULL) AND (g.status IS NULL OR g.status = 'published')${forDevice}
          AND (g.status IS NULL OR g.status = 'published')
-         AND (g.id NOT ILIKE '%cyber%dodge%' AND g.name NOT ILIKE '%cyber dodge%')
+         AND (g.id NOT ILIKE '%cyber%dodge%' AND g.name NOT ILIKE '%cyber dodge%')${listedOnly}
          ${categoryFilter}
          ORDER BY RANDOM()
          LIMIT $1 OFFSET $2`,
@@ -2607,7 +2609,7 @@ app.get('/api/games', async (req, res) => {
          LEFT JOIN score_activity sa ON sa.game_id = g.id
          WHERE (g.multiplayer_only = FALSE OR g.multiplayer_only IS NULL) AND (g.status IS NULL OR g.status = 'published')${forDevice}
          AND (g.status IS NULL OR g.status = 'published')
-         AND (g.id NOT ILIKE '%cyber%dodge%' AND g.name NOT ILIKE '%cyber dodge%')
+         AND (g.id NOT ILIKE '%cyber%dodge%' AND g.name NOT ILIKE '%cyber dodge%')${listedOnly}
          ${categoryFilter}
          ORDER BY ${orderBy}
          LIMIT $1 OFFSET $2`,
@@ -2620,7 +2622,7 @@ app.get('/api/games', async (req, res) => {
       `SELECT COUNT(*) FROM games g
        WHERE (g.multiplayer_only = FALSE OR g.multiplayer_only IS NULL) AND (g.status IS NULL OR g.status = 'published')${forDevice}
        AND (g.status IS NULL OR g.status = 'published')
-       AND (g.id NOT ILIKE '%cyber%dodge%' AND g.name NOT ILIKE '%cyber dodge%')
+       AND (g.id NOT ILIKE '%cyber%dodge%' AND g.name NOT ILIKE '%cyber dodge%')${listedOnly}
        ${category ? `AND EXISTS (SELECT 1 FROM game_categories gc WHERE gc.game_id = g.id AND gc.category = $1)` : ''}`,
       countParams
     );
@@ -3729,6 +3731,7 @@ function formatGame(row) {
     fileSize: row.file_size,
     createdAt: row.created_at,
     status: row.status || 'published',
+    listed: row.listed === true,
     version: row.version || '1.0.0',
     verificationStatus: row.verification_status || 'unverified',
     verificationNotes: row.verification_notes || null,

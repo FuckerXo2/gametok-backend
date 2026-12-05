@@ -607,6 +607,14 @@ export const runMigrations = async () => {
       ALTER TABLE games ADD COLUMN IF NOT EXISTS verification_status VARCHAR(32) DEFAULT 'unverified';
       ALTER TABLE games ADD COLUMN IF NOT EXISTS verification_notes TEXT;
 
+      -- On the Pixil app's Games/Explore when TRUE (the catalog has many older games that aren't).
+      -- List or hide a game with SQL, no app update:  UPDATE games SET listed = TRUE WHERE id = 'tennis';
+      ALTER TABLE games ADD COLUMN IF NOT EXISTS listed BOOLEAN DEFAULT FALSE;
+      -- first run only: the games the app used to list from its own built-in list
+      UPDATE games SET listed = TRUE
+        WHERE (id IN ('no-rules-fc','street-5s','knockout','supreme-fight-club','who-among-us','tennis','hide-and-seek','power-clash'))
+          AND NOT EXISTS (SELECT 1 FROM games WHERE listed = TRUE);
+
       -- Personal developer API keys (games.gametok.co → Settings → API Keys). Only a sha256 of
       -- the key is stored; the plaintext is shown once at creation.
       CREATE TABLE IF NOT EXISTS developer_api_keys (
