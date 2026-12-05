@@ -134,6 +134,7 @@ export function initializePresenceSocket(httpServer) {
         }
 
         setStatus(userId, 'online', socket.id);
+        remember(userId, null);   // last seen = now (the Friends screen's "On Pixil now" reads this across both regions)
 
         socket.on('presence:set', ({ status, gameId }) => {
             const allowed = ['online', 'in-game', 'idle'];
@@ -214,6 +215,17 @@ export function getPresenceSummary() {
         if (entry.gameId) byGame[entry.gameId] = (byGame[entry.gameId] || 0) + 1;
     }
     return { connected: presence.size, byStatus, byGame };
+}
+
+// one player's live status on this server instance (null = not connected here)
+export function getLivePresence(userId) {
+    const e = presence.get(userId);
+    return e ? { status: e.status, gameId: e.gameId || null } : null;
+}
+
+// everyone connected to this server instance
+export function getLiveUserIds() {
+    return [...presence.keys()];
 }
 
 export function getPresenceSnapshot() {

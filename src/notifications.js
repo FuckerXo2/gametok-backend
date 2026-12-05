@@ -241,11 +241,13 @@ async function notifyFollow(followerId, followedUserId) {
     const follower = await db.getUserById(followerId);
     if (!follower || followerId === followedUserId) return;
 
+    // Pixil has friends, not followers: a one-way follow is a friend request; following back accepts it
+    const back = await pool.query('SELECT 1 FROM followers WHERE follower_id = $1 AND following_id = $2', [followedUserId, followerId]);
     await notifyUser(followedUserId, {
       type: 'social',
       action: 'follow',
       title: compactName(follower),
-      body: 'started following you',
+      body: back.rows.length ? 'accepted your friend request' : 'sent you a friend request',
       actorUserId: followerId,
       data: { type: 'social', action: 'follow', userId: followerId },
       dedupeKey: `follow:${followerId}:${followedUserId}`,

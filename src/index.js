@@ -21,7 +21,7 @@ import { runMultiplayerMigration } from './migrations/multiplayer-tables.js';
 import { initializePkSocket } from './pk-socket.js';
 import { initializeLobbySocket } from './lobby-socket.js';
 import { initializeChatSocket } from './chat-socket.js';
-import { initializePresenceSocket, presenceRouter } from './presence-socket.js';
+import { initializePresenceSocket, presenceRouter, getLivePresence, getLiveUserIds } from './presence-socket.js';
 import { initializeScoreLobbySocket, scoreLobbyRouter, ensureScoreLobbyColumn } from './score-lobby-socket.js';
 import aiRouter from './ai.js';
 import { postsPublicRouter, postsAdminRouter } from './posts-router.js';
@@ -3885,10 +3885,24 @@ app.get('/api/users/:id', async (req, res) => {
       // Tables might not exist yet for this user, use defaults
     }
 
+    const viewerIsSelf = token ? (await pool.query('SELECT 1 FROM users WHERE id = session_user_id($1) AND id = $2', [token, user.id])).rows.length > 0 : false;
+    const theyFollowMe = !viewerIsSelf && token ? (await pool.query(
+      'SELECT 1 FROM followers WHERE follower_id = $1 AND following_id = session_user_id($2)', [user.id, token])).rows.length > 0 : false;
+    const friendship = viewerIsSelf ? 'self' : isMutual ? 'friends' : isFollowing ? 'sent' : theyFollowMe ? 'incoming' : 'none';
+    const friendsCount = (await pool.query(
+      `SELECT COUNT(*)::int AS n FROM followers a JOIN followers b ON b.follower_id = a.following_id AND b.following_id = a.follower_id
+        WHERE a.follower_id = $1`, [user.id])).rows[0].n;
+    const formatted = await formatUserWithFollowCounts(user);
+    if (!viewerIsSelf) delete formatted.email;
+    const live = getLivePresence(user.id);
     res.json({
-      user: await formatUserWithFollowCounts(user),
+      user: formatted,
       isFollowing,
       isMutual,
+      friendship,
+      friendsCount,
+      presence: live ? { status: live.status, gameId: live.gameId } : { status: 'offline', gameId: null },
+      look: await avatarRecordOf(user.id).catch(() => null),   // their 3D avatar, for the profile's full-body view
       stats: {
         followers: parseInt(followers.rows[0].count),
         following: parseInt(following.rows[0].count),
@@ -4125,6 +4139,98 @@ app.post('/api/users/:id/follow', async (req, res) => {
     const isMutual = following && theyFollowUs.rows.length > 0;
 
     res.json({ following, isMutual });
+  } catch (e) {
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// ── Friends (the app's Friends tab) ──
+// Pixil has friends, not followers: a one-way follow is a friend request, a follow back accepts it, mutual = friends.
+const friendRow = (r) => ({
+  id: r.id, username: r.username, displayName: r.display_name, avatar: r.avatar, verified: Boolean(r.verified),
+});
+function withPresence(u, lastRow) {
+  const live = getLivePresence(u.id);
+  if (live) return { ...u, status: live.status, gameId: live.gameId };
+  return { ...u, status: 'offline', gameId: null, lastSeen: lastRow?.last_seen || null, lastGameId: lastRow?.last_game || null };
+}
+
+app.get('/api/friends', async (req, res) => {
+  const me = await userFromToken(req);
+  if (!me) return res.status(401).json({ error: 'Sign in first' });
+  try {
+    const rel = await pool.query(
+      `SELECT u.id, u.username, u.display_name, u.avatar, u.verified,
+              EXISTS (SELECT 1 FROM followers a WHERE a.follower_id = $1 AND a.following_id = u.id) AS i_follow,
+              EXISTS (SELECT 1 FROM followers b WHERE b.follower_id = u.id AND b.following_id = $1) AS they_follow,
+              GREATEST(
+                (SELECT created_at FROM followers a WHERE a.follower_id = $1 AND a.following_id = u.id),
+                (SELECT created_at FROM followers b WHERE b.follower_id = u.id AND b.following_id = $1)) AS since
+         FROM users u
+        WHERE u.id <> $1
+          AND u.id IN (SELECT following_id FROM followers WHERE follower_id = $1
+                       UNION SELECT follower_id FROM followers WHERE following_id = $1)
+          AND u.id NOT IN (SELECT blocked_id FROM blocked_users WHERE blocker_id = $1)
+          AND u.id NOT IN (SELECT blocker_id FROM blocked_users WHERE blocked_id = $1)
+        ORDER BY since DESC NULLS LAST
+        LIMIT 1000`,
+      [me.id]
+    );
+    const ids = rel.rows.map((r) => r.id);
+    const last = new Map();
+    if (ids.length) {
+      const l = await pool.query('SELECT user_id, last_seen, last_game FROM presence_last WHERE user_id = ANY($1::uuid[])', [ids]);
+      for (const r of l.rows) last.set(r.user_id, r);
+    }
+    const friends = [], requests = [], sent = [];
+    for (const r of rel.rows) {
+      if (r.i_follow && r.they_follow) friends.push(withPresence(friendRow(r), last.get(r.id)));
+      else if (r.they_follow) requests.push({ ...friendRow(r), at: r.since });
+      else sent.push({ ...friendRow(r), at: r.since });
+    }
+    // online first, then by when they were last on
+    const rank = (f) => (f.status === 'in-game' ? 0 : f.status === 'offline' ? 2 : 1);
+    friends.sort((a, b) => rank(a) - rank(b) || new Date(b.lastSeen || 0) - new Date(a.lastSeen || 0));
+
+    // "On Pixil now": real players on right now (or in the last 30 min, so the other region's players show too),
+    // who have an avatar picture and aren't already friends / requested / blocked
+    const skip = new Set([me.id, ...ids]);
+    const liveIds = getLiveUserIds().filter((id) => !skip.has(id) && /^[0-9a-f-]{36}$/i.test(id)).slice(0, 300);
+    const others = await pool.query(
+      `SELECT u.id, u.username, u.display_name, u.avatar, u.verified, p.last_seen, p.last_game
+         FROM users u LEFT JOIN presence_last p ON p.user_id = u.id
+        WHERE (u.id = ANY($2::uuid[]) OR p.last_seen > NOW() - INTERVAL '30 minutes')
+          AND u.id <> $1
+          AND u.avatar LIKE 'https%'
+          AND u.id NOT IN (SELECT following_id FROM followers WHERE follower_id = $1)
+          AND u.id NOT IN (SELECT follower_id FROM followers WHERE following_id = $1)
+          AND u.id NOT IN (SELECT blocked_id FROM blocked_users WHERE blocker_id = $1)
+          AND u.id NOT IN (SELECT blocker_id FROM blocked_users WHERE blocked_id = $1)
+        ORDER BY p.last_seen DESC NULLS LAST
+        LIMIT 40`,
+      [me.id, liveIds]
+    );
+    const onPixil = others.rows.map((r) => {
+      const live = getLivePresence(r.id);
+      return { ...friendRow(r), status: live?.status || 'online', gameId: live ? live.gameId : null };
+    }).sort((a, b) => (a.gameId ? 0 : 1) - (b.gameId ? 0 : 1)).slice(0, 20);
+
+    res.json({ friends, requests, sent, onPixil });
+  } catch (e) {
+    console.error('[Friends] list:', e.message);
+    res.status(500).json({ error: 'Server error' });
+  }
+});
+
+// Decline a friend request (removes their one-way follow of me)
+app.post('/api/friends/:id/decline', async (req, res) => {
+  const me = await userFromToken(req);
+  if (!me) return res.status(401).json({ error: 'Sign in first' });
+  try {
+    const iFollow = await pool.query('SELECT 1 FROM followers WHERE follower_id = $1 AND following_id = $2', [me.id, req.params.id]);
+    if (iFollow.rows.length) return res.status(400).json({ error: 'You are already friends' });
+    await pool.query('DELETE FROM followers WHERE follower_id = $1 AND following_id = $2', [req.params.id, me.id]);
+    res.json({ ok: true });
   } catch (e) {
     res.status(500).json({ error: 'Server error' });
   }
