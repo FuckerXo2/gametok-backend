@@ -737,8 +737,11 @@ export const runMigrations = async () => {
         created_at TIMESTAMP DEFAULT NOW()
       );
       -- Uploaded HTML games were stored as gametok.co/api/... which serves the website, not the game.
-      UPDATE games SET embed_url = replace(embed_url, 'https://gametok.co/api/', 'https://gametok-backend-267787411422.us-central1.run.app/api/')
+      UPDATE games SET embed_url = replace(embed_url, 'https://gametok.co/api/', 'https://gametok-backend-267787411422.europe-west2.run.app/api/')
         WHERE embed_url LIKE 'https://gametok.co/api/games/%/play-html';
+      -- the Iowa backend was deleted 2026-12-05: anything still pointing there points at London
+      UPDATE games SET embed_url = replace(embed_url, 'https://gametok-backend-267787411422.us-central1.run.app/', 'https://gametok-backend-267787411422.europe-west2.run.app/')
+        WHERE embed_url LIKE 'https://gametok-backend-267787411422.us-central1.run.app/%';
 
       CREATE TABLE IF NOT EXISTS game_versions (
         id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
