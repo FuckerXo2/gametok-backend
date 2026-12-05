@@ -284,7 +284,7 @@ export async function avatarRecordOf(userId) {
 
 async function userFrom(req, res) {
   const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-  const r = token ? await pool.query('SELECT id FROM users WHERE token = $1', [token]) : { rows: [] };
+  const r = token ? await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]) : { rows: [] };
   if (!r.rows[0]) { res.status(401).json({ error: 'Sign in to save your avatar', code: 'SIGN_IN' }); return null; }
   return r.rows[0];
 }
@@ -334,7 +334,7 @@ router.post('/pictures/render', async (req, res) => {
 router.get('/feed', async (req, res) => {
   try {
     const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-    const r = token ? await pool.query('SELECT u.id, p.record FROM users u LEFT JOIN avatar_profiles p ON p.user_id::text = u.id::text WHERE u.token = $1', [token]) : { rows: [] };
+    const r = token ? await pool.query('SELECT u.id, p.record FROM users u LEFT JOIN avatar_profiles p ON p.user_id::text = u.id::text WHERE u.id = session_user_id($1)', [token]) : { rows: [] };
     const body = r.rows[0]?.record?.body || req.query.body;   // (signed out: the app says which body it shows)
     res.set('Cache-Control', 'private, max-age=300');
     res.json({ order: feedFor(r.rows[0]?.id, body) });

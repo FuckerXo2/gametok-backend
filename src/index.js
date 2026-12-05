@@ -62,6 +62,14 @@ app.use(express.json({
   verify: (req, res, buf) => { if (req.originalUrl.startsWith('/api/developer/matches/')) req.rawBody = buf; }
 }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
+// a signed-in request keeps its session alive for another SESSION_DAYS (written at most once a day per session)
+app.use((req, res, next) => {
+  const t = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+  if (t && t.length <= 200) pool.query(
+    "UPDATE user_sessions SET last_seen_at = NOW(), expires_at = NOW() + INTERVAL '" + SESSION_DAYS + " days' WHERE token_hash = $1 AND last_seen_at < NOW() - INTERVAL '1 day' AND expires_at > NOW()",
+    [tokenHash(t)]).catch(() => {});
+  next();
+});
 
 // Request logging for AI & Admin endpoints
 app.use((req, res, next) => {
@@ -98,7 +106,7 @@ async function requireAdmin(req, res, next) {
   const bearer = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
   if (bearer) {
     try {
-      const admin = await pool.query('SELECT 1 FROM users WHERE token = $1 AND is_admin = TRUE', [bearer]);
+      const admin = await pool.query('SELECT 1 FROM users WHERE id = session_user_id($1) AND is_admin = TRUE', [bearer]);
       if (admin.rowCount) return next();
     } catch (err) {
       console.error('[Admin] account check failed:', err.message);
@@ -147,7 +155,45 @@ app.get('/', (req, res) => {
   res.json({ status: 'ok', service: 'GameTOK API', version: '2.0.0' });
 });
 
-const hashPassword = (password) => crypto.createHash('sha256').update(password).digest('hex');
+// Passwords (2026-12-05): scrypt with a random salt, stored as "s1$<salt>$<hash>". Accounts from before keep their old
+// unsalted SHA-256 until they next sign in, when checkPassword re-saves it the new way.
+const scryptAsync = (pw, salt) => new Promise((ok, no) => crypto.scrypt(pw, salt, 32, { N: 16384, r: 8, p: 1 }, (e, k) => e ? no(e) : ok(k)));
+async function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  return 's1$' + salt + '$' + (await scryptAsync(String(password), salt)).toString('hex');
+}
+// -> { ok, upgrade } (upgrade: it was an old-style hash, to be saved again with hashPassword)
+async function verifyPassword(password, stored) {
+  if (!stored || password == null) return { ok: false };
+  if (stored.startsWith('s1$')) {
+    const [, salt, hash] = stored.split('$');
+    const got = await scryptAsync(String(password), salt);
+    const want = Buffer.from(hash, 'hex');
+    return { ok: got.length === want.length && crypto.timingSafeEqual(got, want) };
+  }
+  const legacy = crypto.createHash('sha256').update(String(password)).digest('hex');
+  const ok = legacy.length === stored.length && crypto.timingSafeEqual(Buffer.from(legacy), Buffer.from(stored));
+  return { ok, upgrade: ok };
+}
+// the password check every sign-in path uses: right or wrong, and an old-style hash is upgraded on the way
+async function checkPassword(user, password) {
+  const v = await verifyPassword(password, user.password);
+  if (v.upgrade) await pool.query('UPDATE users SET password = $1 WHERE id = $2', [await hashPassword(password), user.id]).catch(() => {});
+  return v.ok;
+}
+
+// Sign-in sessions (2026-12-05): one per sign-in (per device), kept only as a SHA-256 of the token, and gone after 90
+// days unused (each use pushes that back, at most once a day). SQL finds the account with session_user_id($1), a
+// function made in runSessionsMigration. Logging out ends that device's session only.
+const SESSION_DAYS = 90;
+const tokenHash = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
+async function issueSession(userId) {
+  const token = generateToken();
+  await pool.query(
+    "INSERT INTO user_sessions (token_hash, user_id, expires_at) VALUES ($1, $2, NOW() + INTERVAL '" + SESSION_DAYS + " days')",
+    [tokenHash(token), userId]);
+  return token;
+}
 const generateToken = () => crypto.randomBytes(32).toString('hex');
 
 // ─── Google Sign-In verification ─────────────────────────────
@@ -404,13 +450,12 @@ app.post('/api/auth/signup', async (req, res) => {
     try {
       const taken = await pool.query('SELECT 1 FROM users WHERE LOWER(username) = LOWER($1)', [username]);
       if (taken.rows.length) return res.status(409).json({ error: 'That username is taken', code: 'USERNAME_TAKEN' });
-      const token = generateToken();
       const r = await pool.query(
-        `INSERT INTO users (username, password, display_name, token, birthday) VALUES ($1, $2, $3, $4, $5)
+        `INSERT INTO users (username, password, display_name, birthday) VALUES ($1, $2, $3, $4)
          ON CONFLICT DO NOTHING RETURNING *`,
-        [username, hashPassword(password), displayName || username, token, born]);
+        [username, await hashPassword(password), displayName || username, born]);
       if (!r.rows[0]) return res.status(409).json({ error: 'That username is taken', code: 'USERNAME_TAKEN' });
-      return res.json({ user: await formatUserWithFollowCounts(r.rows[0]), token });
+      return res.json({ user: await formatUserWithFollowCounts(r.rows[0]), token: await issueSession(r.rows[0].id) });
     } catch (e) {
       console.error(e);
       return res.status(500).json({ error: 'Could not create your account' });
@@ -427,11 +472,10 @@ app.post('/api/auth/signup', async (req, res) => {
     );
     if (existing.rows.length > 0) return res.status(400).json({ error: 'Username or email already in use' });
 
-    const token = generateToken();
     const result = await pool.query(
-      `INSERT INTO users (username, email, password, display_name, token, email_verified) 
-       VALUES ($1, $2, $3, $4, $5, FALSE) RETURNING *`,
-      [username, email.toLowerCase(), hashPassword(password), displayName || username, token]
+      `INSERT INTO users (username, email, password, display_name, email_verified)
+       VALUES ($1, $2, $3, $4, FALSE) RETURNING *`,
+      [username, email.toLowerCase(), await hashPassword(password), displayName || username]
     );
 
     const user = result.rows[0];
@@ -461,7 +505,7 @@ app.post('/api/auth/login', async (req, res) => {
     const result = await pool.query('SELECT * FROM users WHERE LOWER(username) = LOWER($1) OR LOWER(email) = LOWER($1)', [username]);
     const user = result.rows[0];
 
-    if (!user || user.password !== hashPassword(password)) {
+    if (!user || !(await checkPassword(user, password))) {
       return res.status(401).json({ error: 'Wrong username or password', code: 'BAD_LOGIN' });
     }
 
@@ -490,14 +534,7 @@ app.post('/api/auth/login', async (req, res) => {
       });
     }
 
-    let token = user.token;
-    if (!token) {
-      token = generateToken();
-      await pool.query('UPDATE users SET token = $1 WHERE id = $2', [token, user.id]);
-      user.token = token;
-    }
-
-    res.json({ user: await formatUserWithFollowCounts(user), token });
+    res.json({ user: await formatUserWithFollowCounts(user), token: await issueSession(user.id) });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: 'Server error: ' + e.message });
@@ -552,16 +589,14 @@ app.post('/api/auth/handoff/:id/claim', async (req, res) => {
   if (!done.rows[0]) return res.status(410).json({ error: 'This sign-in has expired. Try again.', code: 'EXPIRED' });
   const u = (await pool.query('SELECT * FROM users WHERE id = $1', [h.user_id])).rows[0];
   if (!u) return res.status(404).json({ error: 'User account not found' });
-  let token = u.token;
-  if (!token) { token = generateToken(); await pool.query('UPDATE users SET token = $1 WHERE id = $2', [token, u.id]); u.token = token; }
-  res.json({ user: await formatUserWithFollowCounts(u), token });
+  res.json({ user: await formatUserWithFollowCounts(u), token: await issueSession(u.id) });
 });
 
 // ── Account settings (the app's Settings screen) ──
 async function userFromToken(req) {
   const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
   if (!token) return null;
-  const r = await pool.query('SELECT * FROM users WHERE token = $1', [token]);
+  const r = await pool.query('SELECT * FROM users WHERE id = session_user_id($1)', [token]);
   return r.rows[0] || null;
 }
 
@@ -577,10 +612,12 @@ app.post('/api/auth/password', async (req, res) => {
   const user = await userFromToken(req);
   if (!user) return res.status(401).json({ error: 'Sign in first' });
   const { current, next } = req.body || {};
-  if (user.password && user.password !== hashPassword(String(current || ''))) return res.status(400).json({ error: 'Your current password is wrong', code: 'BAD_PASSWORD' });
+  if (user.password && !(await checkPassword(user, String(current || '')))) return res.status(400).json({ error: 'Your current password is wrong', code: 'BAD_PASSWORD' });
   if (String(next || '').length < 8) return res.status(400).json({ error: 'Passwords are at least 8 characters', code: 'BAD_PASSWORD' });
   if (String(next).toLowerCase().includes(user.username.toLowerCase())) return res.status(400).json({ error: 'Your password can’t contain your username', code: 'BAD_PASSWORD' });
-  await pool.query('UPDATE users SET password = $1 WHERE id = $2', [hashPassword(next), user.id]);
+  await pool.query('UPDATE users SET password = $1, token = NULL WHERE id = $2', [await hashPassword(next), user.id]);
+  const mine = tokenHash((req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim());
+  await pool.query('DELETE FROM user_sessions WHERE user_id = $1 AND token_hash <> $2', [user.id, mine]);   // (other devices out)
   res.json({ ok: true });
 });
 
@@ -642,14 +679,8 @@ app.post('/api/auth/verify-code', async (req, res) => {
     }
 
     const user = userRes.rows[0];
-    let token = user.token || generateToken();
-
-    // Mark email as verified and refresh token
-    await pool.query(
-      'UPDATE users SET email_verified = TRUE, token = $1 WHERE id = $2',
-      [token, user.id]
-    );
-    user.token = token;
+    await pool.query('UPDATE users SET email_verified = TRUE WHERE id = $1', [user.id]);
+    const token = await issueSession(user.id);
 
     // Register this device as trusted
     if (deviceId) {
@@ -758,11 +789,6 @@ app.post('/api/auth/oauth', async (req, res) => {
     if (result.rows.length > 0) {
       // Existing user - reuse existing token or generate new if null
       user = result.rows[0];
-      token = user.token;
-      if (!token) {
-        token = generateToken();
-        await pool.query('UPDATE users SET token = $1 WHERE id = $2', [token, user.id]);
-      }
     } else {
       // Check if email already exists. Only auto-link to an existing account when the
       // provider has VERIFIED the email — otherwise a forged/unverified email could be
@@ -772,30 +798,22 @@ app.post('/api/auth/oauth', async (req, res) => {
         if (result.rows.length > 0) {
           // Link OAuth to existing account
           user = result.rows[0];
-          token = user.token;
-          if (!token) {
-            token = generateToken();
-          }
-          await pool.query(
-            'UPDATE users SET oauth_provider = $1, oauth_id = $2, token = $3 WHERE id = $4',
-            [provider, oauthId, token, user.id]
-          );
+          await pool.query('UPDATE users SET oauth_provider = $1, oauth_id = $2 WHERE id = $3', [provider, oauthId, user.id]);
         }
       }
 
       if (!user) {
         // Create new user WITHOUT username - they must choose one in onboarding
         isNewUser = true;
-        token = generateToken();
-
         result = await pool.query(
-          `INSERT INTO users (username, email, display_name, oauth_provider, oauth_id, token) 
-           VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-          [null, userEmail, userName, provider, oauthId, token]
+          `INSERT INTO users (username, email, display_name, oauth_provider, oauth_id)
+           VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+          [null, userEmail, userName, provider, oauthId]
         );
         user = result.rows[0];
       }
     }
+    token = await issueSession(user.id);
 
     res.json({ user: await formatUserWithFollowCounts(user), token, isNewUser });
   } catch (e) {
@@ -809,7 +827,7 @@ app.get('/api/auth/me', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'No token' });
 
   try {
-    const result = await pool.query('SELECT * FROM users WHERE token = $1', [token]);
+    const result = await pool.query('SELECT * FROM users WHERE id = session_user_id($1)', [token]);
     if (result.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     res.json({ user: await formatUserWithFollowCounts(result.rows[0]) });
   } catch (e) {
@@ -820,6 +838,7 @@ app.get('/api/auth/me', async (req, res) => {
 app.post('/api/auth/logout', async (req, res) => {
   const token = req.headers.authorization?.replace('Bearer ', '');
   if (token) {
+    await pool.query('DELETE FROM user_sessions WHERE token_hash = $1', [tokenHash(token)]);
     await pool.query('UPDATE users SET token = NULL WHERE token = $1', [token]);
   }
   res.json({ success: true });
@@ -836,10 +855,10 @@ app.delete('/api/auth/delete-account', async (req, res) => {
   const { password, confirm } = req.body || {};
 
   try {
-    const u = (await pool.query('SELECT id, username, password FROM users WHERE token = $1', [token])).rows[0];
+    const u = (await pool.query('SELECT id, username, password FROM users WHERE id = session_user_id($1)', [token])).rows[0];
     if (!u) return res.status(401).json({ error: 'Invalid token' });
     if (u.password) {
-      if (!password || u.password !== hashPassword(String(password))) return res.status(403).json({ error: 'Wrong password', code: 'BAD_PASSWORD' });
+      if (!password || !(await checkPassword(u, String(password)))) return res.status(403).json({ error: 'Wrong password', code: 'BAD_PASSWORD' });
     } else if (String(confirm || '').replace(/^@/, '').toLowerCase() !== String(u.username).toLowerCase()) {
       return res.status(403).json({ error: 'Type your username to confirm', code: 'BAD_CONFIRM' });
     }
@@ -1134,7 +1153,7 @@ async function authenticateDeveloper(req) {
     return userRes.rows[0];
   }
   if (bearer) {
-    const userRes = await pool.query('SELECT * FROM users WHERE token = $1', [bearer]);
+    const userRes = await pool.query('SELECT * FROM users WHERE id = session_user_id($1)', [bearer]);
     if (!userRes.rows[0]) return null;
     req.authMethod = 'session';
     return userRes.rows[0];
@@ -2246,7 +2265,7 @@ app.post('/api/developer/analytics/session', async (req, res) => {
     const token = req.headers.authorization?.replace('Bearer ', '');
     let userId = null;
     if (token) {
-      const uRes = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+      const uRes = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
       if (uRes.rows.length > 0) userId = uRes.rows[0].id;
     }
 
@@ -2862,7 +2881,7 @@ app.post('/api/search/track', async (req, res) => {
   try {
     let userId = null;
     if (token) {
-      const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+      const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
       userId = userResult.rows[0]?.id || null;
     }
 
@@ -3089,7 +3108,7 @@ app.post('/api/games/:id/player-session', async (req, res) => {
     if (!game) return res.status(404).json({ error: 'Game not found', code: 'GAME_NOT_FOUND' });
 
     const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
-    const userRes = token ? await pool.query('SELECT id, username, display_name, avatar FROM users WHERE token = $1', [token]) : { rows: [] };
+    const userRes = token ? await pool.query('SELECT id, username, display_name, avatar FROM users WHERE id = session_user_id($1)', [token]) : { rows: [] };
     const user = userRes.rows[0] || null;
     const clientId = String(req.headers['x-client-id'] || '').trim().slice(0, 100);
 
@@ -3434,7 +3453,7 @@ app.post('/api/games/:id/play', async (req, res) => {
 
     // Every open is a play session (time played is reported to it); the plays counter below
     // only counts it once per cooldown window.
-    const sessionUser = token ? (await pool.query('SELECT id FROM users WHERE token = $1', [token])).rows[0] : null;
+    const sessionUser = token ? (await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token])).rows[0] : null;
     const platform = (req.headers['sec-ch-ua-mobile'] === '?1' || /mobile|android|iphone|ipad|okhttp|cfnetwork/i.test(req.headers['user-agent'] || '')) ? 'mobile' : 'web';
     const session = await pool.query(
       `INSERT INTO game_sessions (game_id, user_id, client_id, duration_seconds, platform, started_at, ended_at)
@@ -3484,7 +3503,7 @@ app.post('/api/games/:id/play', async (req, res) => {
       return reply({ success: true, counted: false, mode: 'anonymous' });
     }
 
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) {
       if (!clientId) {
         await pool.query('UPDATE games SET plays = plays + 1 WHERE id = $1', [req.params.id]);
@@ -3574,7 +3593,7 @@ app.post('/api/games/:id/view', async (req, res) => {
   try {
     const token = req.headers.authorization?.replace('Bearer ', '');
     const clientId = String(req.headers['x-client-id'] || '').trim();
-    const user = token ? (await pool.query('SELECT id FROM users WHERE token = $1', [token])).rows[0] : null;
+    const user = token ? (await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token])).rows[0] : null;
     const platform = (req.headers['sec-ch-ua-mobile'] === '?1' || /mobile|android|iphone|ipad|okhttp|cfnetwork/i.test(req.headers['user-agent'] || '')) ? 'mobile' : 'web';
     await pool.query(
       `INSERT INTO game_views (game_id, user_id, client_id, platform)
@@ -3598,7 +3617,7 @@ app.post('/api/games/:id/sessions/:sessionId', async (req, res) => {
     if (!/^[0-9a-f-]{36}$/i.test(req.params.sessionId)) return res.status(404).json({ error: 'Session not found' });
     const token = req.headers.authorization?.replace('Bearer ', '');
     const clientId = String(req.headers['x-client-id'] || '').trim();
-    const user = token ? (await pool.query('SELECT id FROM users WHERE token = $1', [token])).rows[0] : null;
+    const user = token ? (await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token])).rows[0] : null;
     const result = await pool.query(
       `UPDATE game_sessions
           SET duration_seconds = GREATEST(duration_seconds, $1::int), ended_at = started_at + make_interval(secs => GREATEST(duration_seconds, $1::int))
@@ -3624,7 +3643,7 @@ app.get('/api/games/:gameId/progress', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
 
     const userId = userResult.rows[0].id;
@@ -3655,7 +3674,7 @@ app.post('/api/games/:gameId/progress', async (req, res) => {
   }
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
 
     const userId = userResult.rows[0].id;
@@ -3732,7 +3751,7 @@ app.get('/api/users/blocked', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
 
@@ -3765,7 +3784,7 @@ app.get('/api/users/recommended', async (req, res) => {
   try {
     let currentUserId = null;
     if (token) {
-      const uResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+      const uResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
       if (uResult.rows.length > 0) currentUserId = uResult.rows[0].id;
     }
 
@@ -3832,7 +3851,7 @@ app.get('/api/users/:id', async (req, res) => {
     let isFollowing = false;
     let isMutual = false;
     if (token) {
-      const currentUserResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+      const currentUserResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
       if (currentUserResult.rows.length > 0) {
         const currentUserId = currentUserResult.rows[0].id;
         const followCheck = await pool.query(
@@ -3889,7 +3908,7 @@ app.get('/api/users/:id/played', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const currentUserResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const currentUserResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (currentUserResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
 
     const isUUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(req.params.id);
@@ -3990,7 +4009,7 @@ app.put('/api/users/:id', async (req, res) => {
   const { displayName, bio, avatar, username } = req.body;
 
   try {
-    const userCheck = await pool.query('SELECT * FROM users WHERE id = $1 AND token = $2', [req.params.id, token]);
+    const userCheck = await pool.query('SELECT * FROM users WHERE id = $1 AND id = session_user_id($2)', [req.params.id, token]);
     if (userCheck.rows.length === 0) return res.status(403).json({ error: 'Not authorized' });
 
     // a new @username: letters, numbers and _, not someone else's, and USERNAME_PRICE Pixils (taken below)
@@ -4060,7 +4079,7 @@ app.post('/api/users/:id/follow', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const currentUser = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const currentUser = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (currentUser.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
 
     const followerId = currentUser.rows[0].id;
@@ -4113,7 +4132,7 @@ app.post('/api/users/:id/accept-request', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const currentUser = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const currentUser = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (currentUser.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
 
     const followerId = req.params.id;
@@ -4162,7 +4181,7 @@ app.get('/api/users/:id/followers', async (req, res) => {
     const token = req.headers.authorization?.replace('Bearer ', '');
     let currentUserId = null;
     if (token) {
-      const currentUserResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+      const currentUserResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
       if (currentUserResult.rows.length > 0) {
         currentUserId = currentUserResult.rows[0].id;
       }
@@ -4251,7 +4270,7 @@ app.get('/api/users/:id/following', async (req, res) => {
     const token = req.headers.authorization?.replace('Bearer ', '');
     let currentUserId = null;
     if (token) {
-      const currentUserResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+      const currentUserResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
       if (currentUserResult.rows.length > 0) {
         currentUserId = currentUserResult.rows[0].id;
       }
@@ -4294,7 +4313,7 @@ app.post('/api/scores', async (req, res) => {
   try {
     let userId = null;
     if (token) {
-      const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+      const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
       if (userResult.rows.length > 0) {
         userId = userResult.rows[0].id;
         await pool.query(
@@ -4353,7 +4372,7 @@ app.post('/api/likes', async (req, res) => {
   if (!gameId) return res.status(400).json({ error: 'gameId required' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
 
@@ -4402,7 +4421,7 @@ app.post('/api/likes/check', async (req, res) => {
       return res.json({ likedGameIds: [] });
     }
 
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) {
       return res.json({ likedGameIds: [] });
     }
@@ -4455,7 +4474,7 @@ app.post('/api/saved-games', async (req, res) => {
   if (!gameId) return res.status(400).json({ error: 'gameId required' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
 
@@ -4503,7 +4522,7 @@ app.post('/api/saved-games/check', async (req, res) => {
       return res.json({ savedGameIds: [] });
     }
 
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) {
       return res.json({ savedGameIds: [] });
     }
@@ -4546,7 +4565,7 @@ app.get('/api/conversations', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
 
@@ -4628,7 +4647,7 @@ app.get('/api/conversations/:userId', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
     const otherUserId = req.params.userId;
@@ -4721,7 +4740,7 @@ app.post('/api/messages', async (req, res) => {
   if (!text && !gameShare) return res.status(400).json({ error: 'text or gameShare required' });
 
   try {
-    const userResult = await pool.query('SELECT id, username FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id, username FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
     const username = userResult.rows[0].username;
@@ -4827,7 +4846,7 @@ app.get('/api/comments/:gameId', async (req, res) => {
 
   // Get current user if authenticated
   if (token) {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length > 0) userId = userResult.rows[0].id;
   }
 
@@ -4877,7 +4896,7 @@ app.post('/api/comments', async (req, res) => {
   }
 
   try {
-    const userResult = await pool.query('SELECT * FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT * FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const user = userResult.rows[0];
 
@@ -4936,7 +4955,7 @@ app.delete('/api/comments/:id', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
 
     await pool.query('DELETE FROM comments WHERE id = $1 AND user_id = $2', [req.params.id, userResult.rows[0].id]);
@@ -4952,7 +4971,7 @@ app.post('/api/comments/:id/like', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
     const commentId = req.params.id;
@@ -4989,7 +5008,7 @@ app.post('/api/report', async (req, res) => {
   if (!userId || !reason) return res.status(400).json({ error: 'userId and reason required' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const reporterId = userResult.rows[0].id;
 
@@ -5018,7 +5037,7 @@ app.post('/api/block', async (req, res) => {
   if (!userId) return res.status(400).json({ error: 'userId required' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const blockerId = userResult.rows[0].id;
 
@@ -5047,7 +5066,7 @@ app.delete('/api/block/:userId', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
 
     await pool.query(
@@ -5067,7 +5086,7 @@ app.get('/api/blocked', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
 
     const result = await pool.query(
@@ -5091,7 +5110,7 @@ app.get('/api/feed/activity', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
 
@@ -5126,7 +5145,7 @@ app.get('/api/feed/global', async (req, res) => {
     // Get current user ID to exclude them
     let excludeUserId = null;
     if (token) {
-      const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+      const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
       if (userResult.rows.length > 0) {
         excludeUserId = userResult.rows[0].id;
       }
@@ -5168,7 +5187,7 @@ app.post('/api/users/:id/report', async (req, res) => {
   if (!reason) return res.status(400).json({ error: 'Reason required' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const reporterId = userResult.rows[0].id;
     const reportedUserId = req.params.id;
@@ -5203,7 +5222,7 @@ app.post('/api/users/:id/block', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const blockerId = userResult.rows[0].id;
     const blockedId = req.params.id;
@@ -5242,7 +5261,7 @@ app.delete('/api/users/:id/block', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const blockerId = userResult.rows[0].id;
     const blockedId = req.params.id;
@@ -5265,7 +5284,7 @@ app.get('/api/users/:id/blocked', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
     const targetId = req.params.id;
@@ -5420,7 +5439,7 @@ app.get('/api/stories', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Unauthorized' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
 
@@ -5483,7 +5502,7 @@ app.post('/api/stories', async (req, res) => {
   if (!mediaUrl) return res.status(400).json({ error: 'Media URL required' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
 
@@ -5512,7 +5531,7 @@ app.post('/api/stories/:storyId/view', async (req, res) => {
   const { storyId } = req.params;
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const viewerId = userResult.rows[0].id;
 
@@ -5543,7 +5562,7 @@ app.delete('/api/stories/:storyId', async (req, res) => {
   const { storyId } = req.params;
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
 
@@ -5576,7 +5595,7 @@ app.get('/api/notifications', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
 
@@ -5659,7 +5678,7 @@ app.post('/api/notifications/register', async (req, res) => {
   if (!pushToken) return res.status(400).json({ error: 'Push token required' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
 
@@ -5713,7 +5732,7 @@ app.post('/api/notifications/unregister', async (req, res) => {
   if (!token) return res.status(401).json({ error: 'Not authenticated' });
 
   try {
-    const userResult = await pool.query('SELECT id FROM users WHERE token = $1', [token]);
+    const userResult = await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [token]);
     if (userResult.rows.length === 0) return res.status(401).json({ error: 'Invalid token' });
     const userId = userResult.rows[0].id;
 
@@ -5744,7 +5763,7 @@ const requireAuth = async (req, res, next) => {
   }
 
   try {
-    const result = await pool.query('SELECT * FROM users WHERE token = $1', [token]);
+    const result = await pool.query('SELECT * FROM users WHERE id = session_user_id($1)', [token]);
     if (result.rows.length === 0) {
       return res.status(401).json({ error: 'Invalid token' });
     }
@@ -5778,6 +5797,30 @@ app.get('/api/multiplayer/challenges/received', requireAuth, multiplayer.getRece
 // ============================================
 // ANONYMOUS PUSH TOKENS MIGRATION
 // ============================================
+
+// Sign-in sessions (see issueSession). The first run carries every account's old shared token over as a session, so
+// nobody is signed out; users.token stays readable by a still-running old version until it's switched off, and is
+// emptied later (a sign-in today never writes it).
+const runSessionsMigration = async () => {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS user_sessions (
+      token_hash CHAR(64) PRIMARY KEY,
+      user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      last_seen_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      expires_at TIMESTAMP NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+    CREATE OR REPLACE FUNCTION session_user_id(t TEXT) RETURNS UUID LANGUAGE sql STABLE AS
+      $fn$ SELECT user_id FROM user_sessions WHERE token_hash = encode(sha256(convert_to(t, 'UTF8')), 'hex') AND expires_at > NOW() $fn$;
+  `);
+  const moved = await pool.query(`
+    INSERT INTO user_sessions (token_hash, user_id, expires_at)
+    SELECT encode(sha256(convert_to(token, 'UTF8')), 'hex'), id, NOW() + INTERVAL '${SESSION_DAYS} days' FROM users WHERE token IS NOT NULL
+    ON CONFLICT (token_hash) DO NOTHING`);
+  await pool.query('DELETE FROM user_sessions WHERE expires_at < NOW()');
+  console.log(`✅ Sign-in sessions ready (${moved.rowCount} carried over)`);
+};
 
 const runAnonymousTokensMigration = async () => {
   try {
@@ -5871,6 +5914,7 @@ const start = async () => {
         await runStoriesMigration();
         await runMultiplayerMigration();
         await runAnonymousTokensMigration();
+        await runSessionsMigration();
         backfillGameCategories().catch((e) => console.warn('[backfill] error:', e.message));
         console.log('✅ Database and migrations initialized successfully');
         break;

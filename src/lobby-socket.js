@@ -38,7 +38,7 @@ export function initializeLobbySocket(server) {
         socket.on('lobby:auth', async ({ token }) => {
             try {
                 const result = await pool.query(
-                    'SELECT id, username, display_name, avatar FROM users WHERE token = $1',
+                    'SELECT id, username, display_name, avatar FROM users WHERE id = session_user_id($1)',
                     [token]
                 );
 

@@ -36,7 +36,7 @@ export function initializeChatSocket(server) {
     socket.on('chat:auth', async ({ token }) => {
       try {
         const result = await pool.query(
-          'SELECT id, username FROM users WHERE token = $1',
+          'SELECT id, username FROM users WHERE id = session_user_id($1)',
           [token]
         );
 
