@@ -409,7 +409,7 @@ router.post('/buy', async (req, res) => {
   if (!V1_ITEMS_ON_SALE && (V1_ITEM.has(itemId) || /^hair-Hair_/.test(itemId))) return res.status(410).json({ error: 'No longer sold', code: 'RETIRED' });
   // the price the player was shown (newer apps send it): a sale that just ended doesn't charge more without asking
   const shown = req.body?.price;
-  if (typeof shown === 'number' && shown !== price) return res.status(409).json({ error: `The price is now ${price} TokBux`, code: 'PRICE_CHANGED', price });
+  if (typeof shown === 'number' && shown !== price) return res.status(409).json({ error: `The price is now ${price} Pixils`, code: 'PRICE_CHANGED', price });
   let client;
   try {
     const user = await userFrom(req, res); if (!user) return;
@@ -423,7 +423,7 @@ router.post('/buy', async (req, res) => {
       if (owns(p.owned, base)) { await client.query('ROLLBACK'); return res.json(view(p)); }   // theirs for good already
       if (p.tokbux < price) {
         await client.query('ROLLBACK');
-        return res.status(402).json({ error: `You need ${price - p.tokbux} more TokBux`, code: 'NOT_ENOUGH_TOKBUX', tokbux: p.tokbux, price });
+        return res.status(402).json({ error: `You need ${price - p.tokbux} more Pixils`, code: 'NOT_ENOUGH_TOKBUX', tokbux: p.tokbux, price });
       }
       const rentals = liveRentals(p.rentals), now = Date.now();
       rentals[base] = Math.max(now, rentals[base] || 0) + Number(rent[3]) * 864e5;
@@ -436,7 +436,7 @@ router.post('/buy', async (req, res) => {
     if (!isConsumable && (price === 0 || owns(p.owned, itemId))) { await client.query('ROLLBACK'); return res.json(view(p)); }
     if (p.tokbux < price) {
       await client.query('ROLLBACK');
-      return res.status(402).json({ error: `You need ${price - p.tokbux} more TokBux`, code: 'NOT_ENOUGH_TOKBUX', tokbux: p.tokbux, price });
+      return res.status(402).json({ error: `You need ${price - p.tokbux} more Pixils`, code: 'NOT_ENOUGH_TOKBUX', tokbux: p.tokbux, price });
     }
     const r = await client.query(
       isConsumable

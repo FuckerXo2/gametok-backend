@@ -144,7 +144,7 @@ router.post('/verify', async (req, res) => {
   try {
     const bearer = (req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
     const u = bearer ? await pool.query('SELECT id FROM users WHERE id = session_user_id($1)', [bearer]) : { rows: [] };
-    if (!u.rows[0]) return res.status(401).json({ error: 'Sign in to buy TokBux', code: 'SIGN_IN' });
+    if (!u.rows[0]) return res.status(401).json({ error: 'Sign in to buy Pixils', code: 'SIGN_IN' });
     const userId = u.rows[0].id;
     const { platform, productId, token } = req.body || {};
     if (!ALL_PACKS[productId] || !token) return res.status(400).json({ error: 'Unknown pack' });
