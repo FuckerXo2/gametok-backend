@@ -291,11 +291,11 @@ async function userFrom(req, res) {
 }
 
 async function profile(client, userId, lock = false) {
-  const fresh = await client.query('INSERT INTO avatar_profiles (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING RETURNING user_id', [userId]);
+  // the starter outfits, a gift to every new player (2026-11-25), go in WITH the new row: a second request arriving
+  // at the same moment (a new account's app asks twice) must never see the profile without them, or the app takes
+  // the starter look off and the new player stands in underwear (seen 2026-12-06).
+  const fresh = await client.query('INSERT INTO avatar_profiles (user_id, owned) VALUES ($1, $2::text[]) ON CONFLICT (user_id) DO NOTHING RETURNING user_id', [userId, STARTER_GIFT]);
   if (fresh.rowCount && WELCOME_TOKBUX) await client.query('INSERT INTO tokbux_ledger (user_id, amount, reason) VALUES ($1, $2, $3)', [userId, WELCOME_TOKBUX, 'welcome']);
-  // the starter outfits, a gift to every new player (2026-11-25): guys start in the bomber set, girls in the puffer set,
-  // and both are theirs so switching body in Me keeps a full outfit. Everyone else buys them in the Shop as before.
-  if (fresh.rowCount) await client.query('UPDATE avatar_profiles SET owned = owned || $2::text[] WHERE user_id = $1', [userId, STARTER_GIFT]);
   const r = await client.query(`SELECT record, owned, tokbux, rentals FROM avatar_profiles WHERE user_id = $1${lock ? ' FOR UPDATE' : ''}`, [userId]);
   const p = r.rows[0];
   const kept = p.record ? wornItems(cleanAvatar(p.record)).filter((id) => ONCE_FREE.has(id) && !p.owned.includes(id)) : [];
