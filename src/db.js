@@ -467,6 +467,16 @@ export const initDB = async () => {
       END $$;
     `);
 
+    // Players in each game right now, as the online hub reports them (POST /api/developer/live, every
+    // ~15 s while anyone's on). A row older than a minute means nobody: the hub sleeps when it's empty.
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS games_live (
+        game_id VARCHAR(100) PRIMARY KEY,
+        playing INTEGER NOT NULL DEFAULT 0,
+        at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `);
+
     // Discovery categories. Multi-label on purpose — a game can be Action AND Adventure — which is
     // why this is a join table rather than more columns on `games`. Replaces the old single-bucket
     // category/subcategory/primary_tab classification (see src/categories.js).
@@ -699,6 +709,8 @@ export const runMigrations = async () => {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS is_internal BOOLEAN NOT NULL DEFAULT FALSE;
       -- When a game was included in the daily "new games" push (src/new-game-push.js).
       ALTER TABLE games ADD COLUMN IF NOT EXISTS announced_at TIMESTAMP;
+      -- The line under a game's picture in the app: what kind of game it is ("Football · 5v5").
+      ALTER TABLE games ADD COLUMN IF NOT EXISTS tagline VARCHAR(40);
       -- App downloads per store per day, from the App Store / Google Play (src/store-stats.js).
       CREATE TABLE IF NOT EXISTS app_store_daily (
         store TEXT NOT NULL,

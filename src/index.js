@@ -1694,6 +1694,25 @@ app.use('/api/developer/games/:id', requireOwnedGame);
 // The game's server checks a player session here before trusting it (with the developer's
 // key, never from the browser). Test keys only accept test sessions and live keys only live
 // ones; a signed-in dashboard session accepts both.
+// The online hub: how many are in each of its games right now (sent every ~15 s while anyone's on; the
+// hub sleeps when empty, so the app never asks it). Only the key owner's own games are kept.
+app.post('/api/developer/live', async (req, res) => {
+  try {
+    const playing = req.body?.playing && typeof req.body.playing === 'object' ? req.body.playing : {};
+    const ids = Object.keys(playing).filter((id) => /^[a-z0-9-]{1,100}$/.test(id)).slice(0, 50);
+    if (!ids.length) return res.json({ ok: true, kept: 0 });
+    const rows = (await pool.query('SELECT id, developer FROM games WHERE id = ANY($1)', [ids])).rows.filter((g) => ownsGame(req.developer, g));
+    for (const g of rows) {
+      const n = Math.max(0, Math.min(100000, Math.floor(+playing[g.id] || 0)));
+      await pool.query('INSERT INTO games_live (game_id, playing, at) VALUES ($1, $2, NOW()) ON CONFLICT (game_id) DO UPDATE SET playing = $2, at = NOW()', [g.id, n]);
+    }
+    res.json({ ok: true, kept: rows.length });
+  } catch (err) {
+    console.error('[live] report:', err);
+    res.status(500).json({ error: 'Could not keep the counts' });
+  }
+});
+
 app.post('/api/developer/sessions/verify', async (req, res) => {
   try {
     const session = String(req.body?.session || '');
@@ -2495,6 +2514,18 @@ app.get('/api/admin/games', async (req, res) => {
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: 'Failed to fetch games' });
+  }
+});
+
+// Who's playing what right now (the app's "N playing now"): fresh counts only, games with nobody left out.
+app.get('/api/games/live', async (_req, res) => {
+  try {
+    const r = await pool.query("SELECT game_id, playing FROM games_live WHERE at > NOW() - INTERVAL '60 seconds' AND playing > 0");
+    res.set('Cache-Control', 'public, max-age=15');
+    res.json({ playing: Object.fromEntries(r.rows.map((x) => [x.game_id, x.playing])) });
+  } catch (err) {
+    console.error('[live] read:', err);
+    res.json({ playing: {} });
   }
 });
 
@@ -3705,6 +3736,7 @@ function formatGame(row) {
     color: row.color,
     thumbnail: row.thumbnail,
     previewVideoUrl: row.preview_video_url || row.previewVideoUrl || null,
+    tagline: row.tagline || null,   // the line under the game's picture in the app ("Football · 5v5")
     // Discovery categories — multi-label, from the game_categories join table.
     // Replaces the old single-bucket category/subcategory/primaryTab/interactionType/
     // classificationConfidence/classificationTags/discoveryChips fields, which had
