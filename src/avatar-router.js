@@ -72,7 +72,8 @@ const ONCE_FREE = new Set(['Male_Peasant', 'Male_Ranger'].flatMap((set) => SLOTS
 // Prices live HERE: the game's own copy (e.g. No Rules FC's HEROES.price) is only for display.
 export const GAME_ITEMS = {
   'no-rules-fc': CHARACTER_PRICES,   // (its heroes are also GameTok characters: src/avatar-items.js)
-  'supreme-fight-club': CHARACTER_PRICES,
+  // + powers for plain avatars (2026-12-06): bought for good, used only in Supreme Fight Club ('power-<id>', game.js POWERS)
+  'supreme-fight-club': { ...CHARACTER_PRICES, 'power-fire': 500, 'power-lightning': 500, 'power-ice': 500, 'power-shadow': 600, 'power-wind': 400 },
   'knockout': { revive: 100, ...CHARACTER_PRICES },
 };
 for (const [game, items] of Object.entries(GAME_ITEMS))
